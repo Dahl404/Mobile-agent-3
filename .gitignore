@@ -1,5 +1,6 @@
 *.o
 qma
+qma-*
 probe
 build/
 work/*
