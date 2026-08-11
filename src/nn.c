@@ -333,20 +333,6 @@ typedef struct {
     int T, M, N;
 } mm_ctx;
 
-static void mm_worker(void *arg, int i0, int i1) {
-    mm_ctx *c = arg;
-    const int nb = c->M / QK4_0;
-    for (int t = i0; t < i1; t++) {
-        const block_q8_0 *xq = c->xq + (size_t)t * nb;
-        float *orow = c->out + (size_t)t * c->N;
-        for (int n = 0; n < c->N; n++) {
-            const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
-            float s;
-            dot_q4_0_q8_0(c->M, col, xq, &s);
-            orow[n] = s;
-        }
-    }
-}
 
 static void mm_worker_col(void *arg, int i0, int i1) {
     mm_ctx *c = arg;
@@ -362,16 +348,19 @@ static void mm_worker_col(void *arg, int i0, int i1) {
     }
 }
 
+
 static void matmul(float *out, const uint8_t *w, int M, int N, int T,
                    block_q8_0 *xq, const float *x) {
     /* quantize input rows (threaded over T) */
     for (int t = 0; t < T; t++)
         quantize_row_q8_0(x + (size_t)t * M, xq + (size_t)t * (M / QK4_0), M);
     mm_ctx c = { x, w, xq, out, T, M, N };
+    /* decode (T=1): columns. prefill (T>1): columns too — the weights are
+       shared across the T rows, so a column-parallel split reads them once. */
     if (T == 1)
         pool_run(mm_worker_col, &c, N);
     else
-        pool_run(mm_worker, &c, T);
+        pool_run(mm_worker_colT, &c, N);
 }
 
 /* ---------------- rms norm ---------------- */
