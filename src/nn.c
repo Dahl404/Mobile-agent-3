@@ -155,9 +155,31 @@ void quantize_row_q8_0(const float *x, block_q8_0 *y, int64_t k) {
     quantize_row_q8_0_impl(x, y, k);
 }
 
-/* ---------------- Q4_0 x Q8_0 dot (block scales) ---------------- */
+/* ---------------- Q4_0 x Q8_0 dot (block scales) ----------------
+ * NEON (aarch64): dequant the 4-bit nibbles to int8 (half-split: low
+ * nibble of qs[j] = weight j, high = weight j+16), then signed dot with
+ * the q8_0 lanes. ~4-8x over the scalar loop on ARMv8.2+ (dotprod). */
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 void dot_q4_0_q8_0(int n, const block_q4_0 *x, const block_q8_0 *y, float *s) {
     const int nb = n / QK4_0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    const int8x16_t  s8b = vdupq_n_s8(0x8);
+    float32x4_t sumv = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const float scale = half_to_float(x[i].d) * half_to_float(y[i].d);
+        const uint8x16_t v0 = vld1q_u8(x[i].qs);
+        const int8x16_t x_l = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, m4b)), s8b);
+        const int8x16_t x_h = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v0, 4)), s8b);
+        const int8x16_t y_l = vld1q_s8(y[i].qs);
+        const int8x16_t y_h = vld1q_s8(y[i].qs + QK4_0 / 2);
+        int32x4_t p = vdotq_s32(vdotq_s32(vdupq_n_s32(0), x_l, y_l), x_h, y_h);
+        sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p), scale);
+    }
+    *s = vaddvq_f32(sumv);
+#else
     float sumf = 0.0f;
     for (int i = 0; i < nb; i++) {
         const float d4 = half_to_float(x[i].d);
@@ -172,22 +194,79 @@ void dot_q4_0_q8_0(int n, const block_q4_0 *x, const block_q8_0 *y, float *s) {
         sumf += (sumi0 + sumi1) * d4 * d8;
     }
     *s = sumf;
+#endif
 }
 
 /* ---------------- Q6_K x Q8_0 dot (16-weight sub-scales vs 32-lane q8_0) - */
 float dot_q6_k_q8_0_256(const block_q6_k *x, const block_q8_0 *y) {
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    /* NEON: dequant the 256 weights to int8 (aux8), then signed dot with
+       the q8_0 lanes, applying the 16 per-16 sub-scales. */
+    int8_t aux8[QK6_K];
+    const uint8_t *ql = x->ql;
+    const uint8_t *qh = x->qh;
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    const uint8x16_t m3b = vdupq_n_u8(0x03);
+    const int8x16_t s32b = vdupq_n_s8(32);
+    int8_t *a = aux8;
+    for (int half = 0; half < 2; half++) {
+        /* ggml q6K layout is QUARTERS per 128 weights:
+             q1: w 0-31    ql[0..31] lo nibble, qh[0..31] bits 0-1
+             q2: w 32-63   ql[32..63] lo nibble, qh[0..31] bits 2-3
+             q3: w 64-95   ql[0..31] hi nibble,  qh[0..31] bits 4-5
+             q4: w 96-127  ql[32..63] hi nibble, qh[0..31] bits 6-7  */
+        const uint8x16_t ql0 = vld1q_u8(ql);
+        const uint8x16_t ql1 = vld1q_u8(ql + 16);
+        const uint8x16_t ql2 = vld1q_u8(ql + 32);
+        const uint8x16_t ql3 = vld1q_u8(ql + 48);
+        const uint8x16_t qh0 = vld1q_u8(qh);
+        const uint8x16_t qh1 = vld1q_u8(qh + 16);
+        uint8x16_t t;
+        t = vshlq_n_u8(vandq_u8(qh0, m3b), 4);
+        vst1q_s8(a + 0,   vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m4b), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(qh1, m3b), 4);
+        vst1q_s8(a + 16,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m4b), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 2), m3b), 4);
+        vst1q_s8(a + 32,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql2, m4b), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh1, 2), m3b), 4);
+        vst1q_s8(a + 48,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql3, m4b), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 4), m3b), 4);
+        vst1q_s8(a + 64,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh1, 4), m3b), 4);
+        vst1q_s8(a + 80,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh0, 6), m3b), 4);
+        vst1q_s8(a + 96,  vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql2, 4), t)), s32b));
+        t = vshlq_n_u8(vandq_u8(vshrq_n_u8(qh1, 6), m3b), 4);
+        vst1q_s8(a + 112, vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql3, 4), t)), s32b));
+        ql += 64; qh += 32; a += 128;
+    }
+    const float d = half_to_float(x->d);
+    float sumf = 0.0f;
+    for (int b = 0; b < QK6_K / QK8_0; b++) {
+        const float d8 = half_to_float(y[b].d);
+        const int8x16_t y_l = vld1q_s8(y[b].qs);
+        const int8x16_t y_h = vld1q_s8(y[b].qs + 16);
+        const int8x16_t x_l = vld1q_s8(aux8 + 32 * b);
+        const int8x16_t x_h = vld1q_s8(aux8 + 32 * b + 16);
+        int32_t s0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), x_l, y_l));
+        int32_t s1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), x_h, y_h));
+        sumf += d * d8 * ((float)s0 * (float)x->scales[2 * b] +
+                          (float)s1 * (float)x->scales[2 * b + 1]);
+    }
+    return sumf;
+#else
     const float d = half_to_float(x->d);
     const uint8_t *ql = x->ql;
     const uint8_t *qh = x->qh;
     float sumf = 0.0f;
     for (int g = 0; g < 16; g++) {
         const float dl = d * (float)x->scales[g];
-        const int b8 = (16 * g) / QK8_0;      /* q8_0 block containing this group */
-        const int l8 = (16 * g) % QK8_0;      /* lane offset inside that block */
+        const int b8 = (16 * g) / QK8_0;
+        const int l8 = (16 * g) % QK8_0;
         const float d8 = half_to_float(y[b8].d);
         int sumi = 0;
         for (int l = 0; l < 16; l++) {
-            const int wi = 16 * g + l;        /* weight index 0..255 */
+            const int wi = 16 * g + l;
             const int half = wi >> 7;
             const int wi7 = wi & 0x7F;
             const int ql_idx = (wi7 & 0x3F) + 64 * half;
@@ -204,6 +283,7 @@ float dot_q6_k_q8_0_256(const block_q6_k *x, const block_q8_0 *y) {
         sumf += dl * d8 * sumi;
     }
     return sumf;
+#endif
 }
 
 /* dequant (debug / embedding rows). Q4_0 nibble layout is half-split:
@@ -301,10 +381,26 @@ static void rms_worker(void *arg, int i0, int i1) {
     for (int t = i0; t < i1; t++) {
         const float *x = c->x + (size_t)t * c->n;
         float *y = c->y + (size_t)t * c->n;
+#if defined(__ARM_NEON)
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 4 <= c->n; i += 4) {
+            float32x4_t xv = vld1q_f32(x + i);
+            acc = vmlaq_f32(acc, xv, xv);
+        }
+        float ss = vaddvq_f32(acc);
+        for (; i < c->n; i++) ss += x[i] * x[i];
+        float r = 1.0f / sqrtf(ss / (float)c->n + c->eps);
+        float32x4_t rv = vdupq_n_f32(r);
+        for (i = 0; i + 4 <= c->n; i += 4)
+            vst1q_f32(y + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(c->w + i)));
+        for (; i < c->n; i++) y[i] = x[i] * r * c->w[i];
+#else
         double ss = 0;
         for (int i = 0; i < c->n; i++) ss += (double)x[i] * x[i];
         float r = 1.0f / sqrtf((float)(ss / c->n) + c->eps);
         for (int i = 0; i < c->n; i++) y[i] = x[i] * r * c->w[i];
+#endif
     }
 }
 static void rms_norm(float *y, const float *x, const float *w, int n, int T, float eps) {
@@ -365,6 +461,16 @@ typedef struct {
     int T, n_head, n_kv, hd, n_ctx, pos0;
 } attn_ctx;
 
+#if defined(__ARM_NEON) && defined(__ARM_FP16_ARGS)
+/* q (f32) dot K (f16): 4 lanes per iteration */
+static inline float f16_dot_neon(const float *q, const uint16_t *k, int hd) {
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int d = 0; d < hd; d += 4)
+        acc = vfmaq_f32(acc, vld1q_f32(q + d), vcvt_f32_f16(vld1_f16((const __fp16 *)(k + d))));
+    return vaddvq_f32(acc);
+}
+#endif
+
 static void attn_decode_one(attn_ctx *c, int t) {
     const int pos = c->pos0 + t;
     const int n_head = c->n_head, n_kv = c->n_kv, hd = c->hd;
@@ -383,18 +489,39 @@ static void attn_decode_one(attn_ctx *c, int t) {
         float maxs = -1e30f;
         for (int p = 0; p <= pos; p++) {
             const uint16_t *kp = khdK + (size_t)p * hd;
-            double s = 0;
-            for (int d = 0; d < hd; d++) s += (double)q[d] * half_to_float(kp[d]);
-            float f = (float)s * scale;
+            float s;
+#if defined(__ARM_NEON) && defined(__ARM_FP16_ARGS)
+            s = f16_dot_neon(q, kp, hd);
+#else
+            {
+                double ss = 0;
+                for (int d = 0; d < hd; d++) ss += (double)q[d] * half_to_float(kp[d]);
+                s = (float)ss;
+            }
+#endif
+            float f = s * scale;
             c->scores[p] = f;
             if (f > maxs) maxs = f;
         }
-        double esum = 0;
+        float esum = 0.0f;
         for (int p = 0; p <= pos; p++) {
             float e = expf(c->scores[p] - maxs);
             c->scores[p] = e;
             esum += e;
         }
+        /* weighted V: accumulate the 64-dim output vector per position */
+#if defined(__ARM_NEON) && defined(__ARM_FP16_ARGS)
+        float32x4_t oacc[16];
+        for (int d = 0; d < hd; d += 4) oacc[d / 4] = vdupq_n_f32(0.0f);
+        for (int p = 0; p <= pos; p++) {
+            const uint16_t *vp = khdV + (size_t)p * hd;
+            const float w = c->scores[p] / esum;
+            const float32x4_t wv = vdupq_n_f32(w);
+            for (int d = 0; d < hd; d += 4)
+                oacc[d / 4] = vfmaq_f32(oacc[d / 4], wv, vcvt_f32_f16(vld1_f16((const __fp16 *)(vp + d))));
+        }
+        for (int d = 0; d < hd; d += 4) vst1q_f32(o + d, oacc[d / 4]);
+#else
         for (int d = 0; d < hd; d++) {
             double acc = 0;
             for (int p = 0; p <= pos; p++) {
@@ -403,6 +530,7 @@ static void attn_decode_one(attn_ctx *c, int t) {
             }
             o[d] = (float)(acc / esum);
         }
+#endif
     }
 }
 
@@ -674,13 +802,25 @@ void runstate_free(runstate_t *rs) {
     memset(rs, 0, sizeof(*rs));
 }
 
+/* state.bin holds n_pos; the KV + conv state live in the file-backed
+   kv.bin arena (persisted via runstate_init_kv) */
 int runstate_save(runstate_t *rs, const char *path) {
-    (void)rs; (void)path;
-    return 0;   /* KV is file-backed (kv.bin) when persisted; see agent.c */
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int32_t np = rs->n_pos;
+    size_t w = fwrite(&np, sizeof(np), 1, f);
+    fclose(f);
+    return w == 1 ? 0 : -1;
 }
 
 int runstate_load(runstate_t *rs, const char *path) {
-    (void)rs; (void)path;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int32_t np = 0;
+    size_t r = fread(&np, sizeof(np), 1, f);
+    fclose(f);
+    if (r != 1) return -1;
+    rs->n_pos = np > 0 ? np : 0;
     return 0;
 }
 
