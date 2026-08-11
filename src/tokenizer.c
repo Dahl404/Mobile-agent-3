@@ -1,21 +1,46 @@
-/* tokenizer.c — qwen35 tokenizer (BPE, gpt2-style, byte-encoded).
+/* tokenizer.c — LFM2.5 (lfm2) tokenizer: byte-level BPE, llama3 rules.
  *
- * Token strings in the GGUF are byte-encoded (GPT2 byte<->unicode), so the
- * BPE operates on byte-encoded text and the final lookup is a direct hash
- * lookup on the stored token string.
+ * The GGUF's tokenizer.ggml.pre = "lfm2" maps to llama.cpp's
+ * LLAMA_VOCAB_PRE_TYPE_LLAMA3: byte-encoded BPE with the llama3
+ * pre-tokenization regex and BOS added by the caller. We use the model's
+ * own merge table from the file (identical to the HF tokenizer).
+ *
+ * Differences vs the qwen35 tokenizer this was ported from:
+ *   - \p{N}{1,3}  (digit runs capped at 3) instead of single digits
+ *   - pure \p{L} letter class (no \p{M} combining marks)
+ *   - symbol class without \p{M}
+ *   - detokenize keeps user-defined/unused tokens (think tags, tool
+ *     sentinels, im markers) so the agent's stream scanners can see them;
+ *     only control tokens are skipped.
  */
 #include "qma.h"
 #include "unicode_tables.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-/* ---------------- utf8 ---------------- */
-static int utf8_cpt_len(uint8_t c) {
-    if (c < 0x80) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
-    return 1;
+/* ---------------- byte <-> unicode map (GPT2) ---------------- */
+static uint16_t byte_to_cpt[256];   /* byte -> unicode codepoint */
+static uint8_t  cpt_to_byte[512];   /* codepoint -> byte (for the mapped range) */
+static int      byte_map_ready = 0;
+
+static void byte_map_init(void) {
+    if (byte_map_ready) return;
+    byte_map_ready = 1;
+    int self[256];
+    for (int b = 0; b < 256; b++) {
+        self[b] = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+    }
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        if (self[b]) byte_to_cpt[b] = (uint16_t)b;
+        else byte_to_cpt[b] = (uint16_t)(256 + n++);
+    }
+    memset(cpt_to_byte, 0xFF, sizeof(cpt_to_byte));
+    for (int b = 0; b < 256; b++) cpt_to_byte[byte_to_cpt[b]] = (uint8_t)b;
 }
 
+/* utf8 helpers (see unicode_tables.h for the range tables) */
 static uint32_t utf8_to_cpt(const char *s, int *len) {
     uint8_t c = (uint8_t)s[0];
     if (c < 0x80) { *len = 1; return c; }
@@ -32,20 +57,16 @@ static void cpt_to_utf8(uint32_t c, char *out) {
     else { out[0] = (char)(0xF0 | (c >> 18)); out[1] = (char)(0x80 | ((c >> 12) & 0x3F)); out[2] = (char)(0x80 | ((c >> 6) & 0x3F)); out[3] = (char)(0x80 | (c & 0x3F)); out[4] = 0; }
 }
 
-/* ---------------- unicode flags ---------------- */
-/* flags bits (llama): 1=undefined 2=number 4=letter 8=separator 0x10=accent 0x20=punct 0x40=symbol 0x80=control 0x100=whitespace */
+/* flags bits (llama): 1=undefined 2=number 4=letter 8=separator 0x10=accent
+   0x20=punct 0x40=symbol 0x80=control 0x100=whitespace */
 static uint16_t cpt_flags(uint32_t cpt) {
-    /* binary search over sorted U_FLAGS */
     int lo = 0, hi = (int)U_FLAGS_COUNT - 1;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
         if (U_FLAGS[mid].start <= cpt) {
-            /* range extends to next start - 1 */
             uint32_t last = (mid + 1 < (int)U_FLAGS_COUNT) ? U_FLAGS[mid + 1].start - 1 : 0x10FFFF;
             if (cpt <= last) {
                 uint16_t f = U_FLAGS[mid].flags;
-                /* OR in the whitespace bit from the explicit set (ref:
-                   unicode_cpt_flags_array) */
                 int lo2 = 0, hi2 = (int)U_WHITESPACE_COUNT - 1;
                 while (lo2 <= hi2) {
                     int mid2 = (lo2 + hi2) >> 1;
@@ -70,25 +91,12 @@ static uint32_t cpt_tolower(uint32_t cpt) {
     return cpt;
 }
 
-/* ---------------- byte <-> unicode map (GPT2) ---------------- */
-static uint16_t byte_to_cpt[256];   /* byte -> unicode codepoint */
-static uint8_t  cpt_to_byte[512];   /* codepoint -> byte (for the mapped range) */
-
-static void byte_map_init(void) {
-    static int done = 0;
-    if (done) return;
-    done = 1;
-    int self[256];
-    for (int b = 0; b < 256; b++) {
-        self[b] = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
-    }
-    int n = 0;
-    for (int b = 0; b < 256; b++) {
-        if (self[b]) byte_to_cpt[b] = (uint16_t)b;
-        else byte_to_cpt[b] = (uint16_t)(256 + n++);
-    }
-    memset(cpt_to_byte, 0xFF, sizeof(cpt_to_byte));
-    for (int b = 0; b < 256; b++) cpt_to_byte[byte_to_cpt[b]] = (uint8_t)b;
+static int utf8_cpt_len(uint8_t c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
 }
 
 /* byte-encode a UTF-8 string into a buffer; returns encoded length.
@@ -106,12 +114,17 @@ static int byte_encode(const char *in, int inlen, char *out) {
     return o;
 }
 
-/* ---------------- qwen35 pre-tokenizer split ---------------- */
-/*
- * Port of unicode_regex_split_custom_qwen35. `cpts` holds the text codepoints.
- * Writes word lengths (in codepoints) into `words`. Returns number of words.
+/* ---------------- llama3 pre-tokenizer split ----------------
+ * regex:
+ *   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+ *   | [^\r\n\p{L}\p{N}]?\p{L}+
+ *   | \p{N}{1,3}
+ *   | ?[^\s\p{L}\p{N}]+[\r\n]*
+ *   | \s*[\r\n]+
+ *   | \s+(?!\S)
+ *   | \s+
  */
-static int split_qwen35(const uint32_t *cpts, int n, int *words, int max_words) {
+static int split_llama3(const uint32_t *cpts, int n, int *words, int max_words) {
     int nw = 0;
     size_t pos = 0;
     while (pos < (size_t)n) {
@@ -119,7 +132,7 @@ static int split_qwen35(const uint32_t *cpts, int n, int *words, int max_words) 
         uint16_t flags = cpt_flags(cpt);
         int wstart = (int)pos;
 
-        /* regex: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
+        /* contractions: 's 't 're 've 'm 'll 'd (case-insensitive) */
         if (cpt == '\'' && pos + 1 < (size_t)n) {
             uint32_t nx = cpt_tolower(cpts[pos + 1]);
             if (nx == 's' || nx == 't' || nx == 'm' || nx == 'd') {
@@ -133,25 +146,30 @@ static int split_qwen35(const uint32_t *cpts, int n, int *words, int max_words) 
             }
         }
 
-        /* regex: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ */
+        /* [^\r\n\p{L}\p{N}]?\p{L}+  — optional non-letter/non-digit prefix,
+           then one or more letters. Mark (\p{M}) is NOT a letter here. */
         if (!(cpt == '\r' || cpt == '\n' || (flags & 2))) {
             uint16_t f1 = (pos + 1 < (size_t)n) ? cpt_flags(cpts[pos + 1]) : 0;
-            if ((flags & (4 | 0x10)) || (f1 & (4 | 0x10))) {
-                pos++;
-                while (pos < (size_t)n && (cpt_flags(cpts[pos]) & (4 | 0x10))) pos++;
+            if ((flags & 4) || (f1 & 4)) {
+                if (!(flags & 4)) pos++;               /* optional prefix */
+                while (pos < (size_t)n && (cpt_flags(cpts[pos]) & 4)) pos++;
                 goto emit;
             }
         }
 
-        /* regex: \p{N} */
-        if (flags & 2) { pos++; goto emit; }
+        /* \p{N}{1,3} — digit runs capped at 3 */
+        if (flags & 2) {
+            int nd = 0;
+            while (pos < (size_t)n && (cpt_flags(cpts[pos]) & 2) && nd < 3) { pos++; nd++; }
+            goto emit;
+        }
 
-        /* regex: <space>?[^\s\p{L}\p{M}\p{N}]+[\r\n]* */
+        /* ?[^\s\p{L}\p{N}]+[\r\n]* — symbols */
         {
             uint16_t f2 = (cpt == ' ' && pos + 1 < (size_t)n) ? cpt_flags(cpts[pos + 1]) : flags;
-            if (!(f2 & (0x100 | 4 | 0x10 | 2)) && flags) {
+            if (!(f2 & (0x100 | 4 | 2)) && flags) {
                 pos += (cpt == ' ');
-                while (pos < (size_t)n && !(cpt_flags(cpts[pos]) & (0x100 | 4 | 0x10 | 2))) pos++;
+                while (pos < (size_t)n && !(cpt_flags(cpts[pos]) & (0x100 | 4 | 2))) pos++;
                 while (pos < (size_t)n && (cpts[pos] == '\r' || cpts[pos] == '\n')) pos++;
                 goto emit;
             }
@@ -167,13 +185,13 @@ static int split_qwen35(const uint32_t *cpts, int n, int *words, int max_words) 
                 nws++;
             }
 
-            /* regex: \s*[\r\n]+ */
+            /* \s*[\r\n]+ */
             if (last_rn > 0) { pos = last_rn; goto emit; }
 
-            /* regex: \s+(?!\S) */
+            /* \s+(?!\S) */
             if (nws > 1 && pos + nws < (size_t)n) { pos += nws - 1; goto emit; }
 
-            /* regex: \s+ */
+            /* \s+ */
             if (nws > 0) { pos += nws; goto emit; }
         }
 
@@ -235,7 +253,7 @@ typedef struct {
     bpe_sym_t *syms;
     int cap, n;
     heap_t heap;
-    char *word;       /* byte-encoded word buffer */
+    char *word;
     int wlen;
 } bpe_ctx_t;
 
@@ -276,14 +294,12 @@ static void bpe_add_bigram(qma_t *m, bpe_ctx_t *b, int left, int right) {
     heap_push(&b->heap, bg);
 }
 
-/* run BPE over one byte-encoded word; append token ids to out */
 static void bpe_word(qma_t *m, bpe_ctx_t *b, const char *word, int wlen, int *out, int *nout, int max_out) {
     b->n = 0;
     b->heap.n = 0;
     b->word = (char *)word;
     b->wlen = wlen;
 
-    /* count utf8 chars for initial symbols */
     int nchars = 0;
     for (int off = 0; off < wlen; ) { off += utf8_cpt_len((uint8_t)word[off]); nchars++; }
     if (nchars + 1 > b->cap) {
@@ -291,7 +307,6 @@ static void bpe_word(qma_t *m, bpe_ctx_t *b, const char *word, int wlen, int *ou
         b->syms = realloc(b->syms, b->cap * sizeof(bpe_sym_t));
     }
 
-    /* initial symbols: one per utf8 char */
     int off = 0, idx = 0;
     while (off < wlen) {
         int cl = utf8_cpt_len((uint8_t)word[off]);
@@ -312,16 +327,12 @@ static void bpe_word(qma_t *m, bpe_ctx_t *b, const char *word, int wlen, int *ou
         bigram_t bg = heap_pop(&b->heap);
         bpe_sym_t *L = &b->syms[bg.left], *R = &b->syms[bg.right];
         if (!L->alive || !R->alive) continue;
-        /* stale check (ref: left_token + right_token != bigram.text): the
-           symbol ids change when either symbol is merged/absorbed */
         if (L->id != bg.li || R->id != bg.ri) continue;
         if (L->next != bg.right) continue;
-        /* merge right into left */
         L->len += R->len;
         R->alive = 0;
         L->next = R->next;
         if (R->next >= 0) b->syms[R->next].prev = bg.left;
-        /* merged symbol id = token id of concatenation */
         L->id = tok_lookup(m, word + L->start, L->len);
         bpe_add_bigram(m, b, L->prev, bg.left);
         bpe_add_bigram(m, b, bg.left, L->next);
@@ -333,10 +344,8 @@ static void bpe_word(qma_t *m, bpe_ctx_t *b, const char *word, int wlen, int *ou
         if (s->id != UINT32_MAX) {
             if (*nout < max_out) out[(*nout)++] = (int)s->id;
         } else {
-            /* fallback: split into bytes */
             for (int j = s->start; j < s->start + s->len; ) {
                 int cl = utf8_cpt_len((uint8_t)word[j]);
-                /* each utf8 char here is one byte-encoded char = one byte */
                 uint32_t id = tok_lookup(m, word + j, cl);
                 if (id != UINT32_MAX && *nout < max_out) out[(*nout)++] = (int)id;
                 j += cl;
@@ -347,7 +356,7 @@ static void bpe_word(qma_t *m, bpe_ctx_t *b, const char *word, int wlen, int *ou
 
 /* ---------------- tokenize with special partition ---------------- */
 typedef struct {
-    int kind;          /* 0 = text (start,len into input), 1 = special id */
+    int kind;          /* 0 = text, 1 = special id */
     int64_t start, len;
     uint32_t id;
 } frag_t;
@@ -356,11 +365,11 @@ typedef struct {
 
 int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
     size_t tlen = strlen(text);
+
     frag_t frags[MAX_FRAGS];
     int nfrag = 1;
     frags[0].kind = 0; frags[0].start = 0; frags[0].len = (int64_t)tlen; frags[0].id = 0;
 
-    /* special-token partition: longest specials first */
     for (int si = 0; si < m->n_special; si++) {
         uint32_t sid = m->special_ids[si];
         const char *st = m->tok_text[sid];
@@ -369,19 +378,14 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
         int i = 0;
         while (i < nfrag) {
             if (frags[i].kind != 0) { i++; continue; }
-            /* find all occurrences of st within this text fragment */
             const char *base = text + frags[i].start;
             int64_t flen = frags[i].len;
             int64_t fpos = 0;
             int changed = 0;
             while (fpos + (int64_t)sl <= flen) {
                 if (memcmp(base + fpos, st, sl) == 0) {
-                    /* split: left text, special, right text */
                     if (nfrag + 2 >= MAX_FRAGS) return -2;
-                    /* shift existing right part (we insert in place) */
                     int64_t left_len = fpos, right_start = fpos + (int64_t)sl;
-                    /* rebuild this slot as: [text left][special][text right] */
-                    /* move the tail of the fragment array */
                     for (int k = nfrag - 1; k > i; k--) frags[k + 2] = frags[k];
                     frags[i].len = left_len;
                     frags[i + 1].kind = 1; frags[i + 1].id = sid; frags[i + 1].len = 0;
@@ -389,8 +393,7 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
                     frags[i + 2].start = frags[i].start + right_start;
                     frags[i + 2].len = flen - right_start;
                     nfrag += 2;
-                    /* continue scanning inside the right part (it may contain more) */
-                    frags[i + 1].start = frags[i].start + fpos; /* unused for kind 1 */
+                    frags[i + 1].start = frags[i].start + fpos;
                     i += 2;
                     changed = 1;
                     break;
@@ -401,11 +404,11 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
         }
     }
 
-    /* tokenize each fragment */
     int nout = 0;
     uint32_t *cpts = malloc(sizeof(uint32_t) * (tlen + 1));
     int *words = malloc(sizeof(int) * (tlen + 1));
     char *enc = malloc(tlen * 4 + 16);
+    if (!cpts || !words || !enc) { free(cpts); free(words); free(enc); return -1; }
     bpe_ctx_t bctx; memset(&bctx, 0, sizeof(bctx));
 
     for (int i = 0; i < nfrag; i++) {
@@ -414,7 +417,6 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
             continue;
         }
         if (frags[i].len == 0) continue;
-        /* decode utf8 -> cpts */
         const char *ftext = text + frags[i].start;
         int64_t flen = frags[i].len;
         int n = 0;
@@ -422,21 +424,19 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
             int l; cpts[n] = utf8_to_cpt(ftext + p, &l);
             n++; p += l;
         }
-        /* split */
-        int nw = split_qwen35(cpts, n, words, (int)tlen + 1);
+        int nw = split_llama3(cpts, n, words, (int)tlen + 1);
         int wstart = 0;
         for (int w = 0; w < nw; w++) {
             int wlen_cpt = words[w];
-            /* build the utf8 string for this word */
             char wutf8[4096];
             int wu = 0;
             for (int k = 0; k < wlen_cpt; k++) {
                 char tmp[8]; cpt_to_utf8(cpts[wstart + k], tmp);
                 int tl = (int)strlen(tmp);
+                if (wu + tl >= (int)sizeof(wutf8)) break;
                 memcpy(wutf8 + wu, tmp, tl); wu += tl;
             }
             wstart += wlen_cpt;
-            /* byte-encode */
             int elen = byte_encode(wutf8, wu, enc);
             if (elen > 0) bpe_word(m, &bctx, enc, elen, out, &nout, max_out);
         }
@@ -447,7 +447,11 @@ int qma_tokenize(qma_t *m, const char *text, int *out, int max_out) {
     return nout;
 }
 
-/* ---------------- detokenize ---------------- */
+/* ---------------- detokenize ----------------
+ * Control tokens (pad/startoftext/endoftext/fim) are skipped. User-defined
+ * and unused tokens — <|im_start|>, <|im_end|>, <think>, </think>,
+ * <|tool_call_start|>, <|tool_call_end|> — are KEPT so the agent's stream
+ * scanners (think/tool detection) can see the markers. */
 int qma_detokenize(qma_t *m, const int *tokens, int n, char *out, int max_out) {
     byte_map_init();
     int o = 0;
@@ -455,12 +459,11 @@ int qma_detokenize(qma_t *m, const int *tokens, int n, char *out, int max_out) {
         int id = tokens[i];
         if (id < 0 || id >= m->n_vocab || !m->tok_text[id]) continue;
         const char *t = m->tok_text[id];
-        /* skip control/unknown specials in display output */
-        if (m->tok_type[id] & (4 | 2)) continue;
+        if (m->tok_type[id] & 2) continue;   /* control only */
         for (const char *p = t; *p && o < max_out - 1; ) {
             int l; uint32_t c = utf8_to_cpt(p, &l);
             uint8_t b = (c < 512) ? cpt_to_byte[c] : 0xFF;
-            if (b == 0xFF) { p += l; continue; } /* shouldn't happen */
+            if (b == 0xFF) { p += l; continue; }
             out[o++] = (char)b;
             p += l;
         }
