@@ -40,7 +40,7 @@
 #include "intern.h"
 #include "align.h"
 
-static const char *DEFAULT_MODEL = "/data/data/com.termux/files/home/projects/bonsai/Bonsai-27B-Q1_0.gguf";
+static const char *DEFAULT_MODEL = "/data/data/com.termux/files/home/projects/models/lfm2.5-2.6b-q4_0.gguf";
 
 /* ---- config ---- */
 static int g_threads = 8, g_ctx = 65536, g_prefetch = 4;
