@@ -485,7 +485,9 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
 }
 
 void qma_free(qma_t *m) {
-    if (m->fd >= 0) {
+    if (m->map_malloc) {
+        free(m->map);
+    } else if (m->fd >= 0) {
         munmap(m->map, m->map_size);
         close(m->fd);
     }
@@ -510,11 +512,36 @@ int qma_load(qma_t *m, const char *path, uint64_t base, char *err, size_t errlen
         snprintf(err, errlen, "cannot stat %s", path);
         return -1;
     }
+    /* resident mode (default): read the whole file into anonymous RAM so
+       the weights are NEVER re-read from storage — every token pass is a
+       RAM read. mmap streams from flash under memory pressure (battery +
+       heat on a phone). Set MA3_MMAP=1 for the old streaming behavior. */
+    const size_t fsz = (size_t)st.st_size;
+    uint8_t *buf = NULL;
+    if (getenv("MA3_MMAP") == NULL) {
+        buf = malloc(fsz);
+        if (buf) {
+            size_t done = 0;
+            while (done < fsz) {
+                ssize_t r = read(fd, buf + done, fsz - done);
+                if (r <= 0) break;
+                done += (size_t)r;
+            }
+            if (done == fsz) {
+                close(fd);
+                m->fd = -1;
+                m->map_malloc = 1;
+                fprintf(stderr, "qma: model resident in RAM (%zu MiB)\n", fsz >> 20);
+                return load_from_map(m, buf, fsz, base, fsz - base, err, errlen);
+            }
+            free(buf);
+            buf = NULL;
+        }
+    }
     m->fd = fd;
-    uint8_t *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    uint8_t *map = mmap(NULL, fsz, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) { close(fd); m->fd = -1; snprintf(err, errlen, "mmap failed"); return -1; }
-    return load_from_map(m, map, (size_t)st.st_size, base,
-                         (size_t)st.st_size - base, err, errlen);
+    return load_from_map(m, map, fsz, base, fsz - base, err, errlen);
 }
 
 /* Load the model embedded in THIS binary's tail (see selfctx.h). */

@@ -120,8 +120,9 @@ typedef struct {
 
 /* ---------- model ---------- */
 typedef struct {
-    /* mmap */
+    /* weights backing: anonymous resident buffer (map_malloc=1) or mmap */
     int      fd;
+    int      map_malloc;
     uint8_t *map;
     size_t   map_size;
     uint64_t g_base;    /* GGUF region base within map (0 = whole file) */
@@ -197,6 +198,7 @@ typedef struct {
     int    kv_fd;
     void  *kv_map;
     size_t kv_map_len;
+    size_t kv_persist_bytes;   /* arena head to persist (KV + conv state) */
     const char *kv_path;
     int    kv_persist;
     /* persistent eval scratch (one arena, sliced) */

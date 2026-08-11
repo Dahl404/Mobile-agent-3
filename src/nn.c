@@ -741,20 +741,16 @@ int runstate_init_kv(runstate_t *rs, int n_ctx, const char *path, int persist) {
         sc * nb_max * sizeof(block_q8_0);  /* sq8 (reused by every matmul) */
     size_t total = kv_bytes + conv_bytes + scratch_bytes;
 
-    if (path && path[0]) {
-        int fd = open(path, O_RDWR | O_CREAT, 0600);
-        if (fd < 0) return -1;
-        if (ftruncate(fd, (off_t)total) != 0) { close(fd); return -1; }
-        rs->kv_fd = fd;
-        rs->kv_map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        rs->kv_path = path;
-        rs->kv_persist = persist;
-        if (rs->kv_map == MAP_FAILED) { rs->kv_map = NULL; close(fd); return -1; }
-    } else {
-        rs->kv_map = mmap(NULL, total, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (rs->kv_map == MAP_FAILED) return -1;
-    }
+    /* resident by default: the arena is anonymous RAM (fixed size, no
+       flash re-reads). The path is only used for explicit save/load at
+       session boundaries. */
+    rs->kv_map = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (rs->kv_map == MAP_FAILED) return -1;
+    rs->kv_fd = -1;
+    rs->kv_path = path;
+    rs->kv_persist = persist;
+    rs->kv_persist_bytes = kv_bytes + conv_bytes;
     rs->kv_map_len = total;
 
     uint8_t *p = rs->kv_map;
@@ -808,24 +804,34 @@ void runstate_free(runstate_t *rs) {
     memset(rs, 0, sizeof(*rs));
 }
 
-/* state.bin holds n_pos; the KV + conv state live in the file-backed
-   kv.bin arena (persisted via runstate_init_kv) */
+/* state.bin = n_pos + the persistent arena head (KV cache + conv state).
+   The arena is anonymous RAM (resident); save/load snapshot it across
+   sessions — one file write per exit, one read per resume. */
 int runstate_save(runstate_t *rs, const char *path) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     int32_t np = rs->n_pos;
-    size_t w = fwrite(&np, sizeof(np), 1, f);
+    if (fwrite(&np, sizeof(np), 1, f) != 1) { fclose(f); return -1; }
+    if (rs->kv_map && rs->kv_persist_bytes > 0) {
+        if (fwrite(rs->kv_map, 1, rs->kv_persist_bytes, f) != rs->kv_persist_bytes) {
+            fclose(f); return -1;
+        }
+    }
     fclose(f);
-    return w == 1 ? 0 : -1;
+    return 0;
 }
 
 int runstate_load(runstate_t *rs, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     int32_t np = 0;
-    size_t r = fread(&np, sizeof(np), 1, f);
+    if (fread(&np, sizeof(np), 1, f) != 1) { fclose(f); return -1; }
+    if (rs->kv_map && rs->kv_persist_bytes > 0) {
+        if (fread(rs->kv_map, 1, rs->kv_persist_bytes, f) != rs->kv_persist_bytes) {
+            fclose(f); return -1;
+        }
+    }
     fclose(f);
-    if (r != 1) return -1;
     rs->n_pos = np > 0 ? np : 0;
     return 0;
 }

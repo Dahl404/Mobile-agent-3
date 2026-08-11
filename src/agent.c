@@ -1411,6 +1411,7 @@ static void usage(const char *prog) {
         "  --reset        wipe the persistent context and start fresh\n"
         "  --no-color     disable ANSI colors\n"
         "  --no-breed     run with the external model file (skip self-embedding)\n"
+        "  --no-resident  stream model/KV from storage instead of keeping them in RAM\n"
         "  -h            help\n"
         "\ninteractive commands: /exit /quit /reset /clear\n",
         prog, DEFAULT_MODEL);
@@ -1522,6 +1523,7 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--no-color") == 0) g_use_color = 0;
         else if (strcmp(argv[i], "--no-breed") == 0) g_no_breed = 1;
+        else if (strcmp(argv[i], "--no-resident") == 0) setenv("MA3_MMAP", "1", 1);
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); usage(argv[0]); return 1; }
     }
