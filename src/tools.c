@@ -919,21 +919,21 @@ void tools_render_header(char *out, size_t outsz) {
     size_t o = 0;
     #define APP(...) do { int w = snprintf(out + o, outsz - o, __VA_ARGS__); \
         if (w < 0 || (size_t)w >= outsz - o) return; o += (size_t)w; } while (0)
-    APP("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+    /* LFM2.5 tool advertisement: plain "List of tools: [{json}]" preamble */
+    APP("List of tools: [");
     for (int i = 0; i < g_n_tools; i++) {
-        APP("{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"%s\",\"parameters\":%s}}\n",
+        if (i > 0) APP(", ");
+        APP("{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"%s\",\"parameters\":%s}}",
             g_tools[i].name, g_tools[i].description, g_tools[i].params_json);
     }
-    APP("</tools>\n\n"
-        "If you choose to call a function ONLY reply in the following format with NO suffix:\n"
-        "\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-        "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
-        "</function>\n</tool_call>\n"
-        "\n<IMPORTANT>\nReminder:\n"
-        "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-        "- Required parameters MUST be specified\n"
-        "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-        "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-        "</IMPORTANT>\n");
+    APP("]\n\n"
+        "To call a tool, emit a pythonic function call wrapped in the sentinels "
+        "<|tool_call_start|> and <|tool_call_end|> — a single block may contain "
+        "several calls separated by commas:\n"
+        "<|tool_call_start|>[read_file(path='src/main.c'), bash(command='ls')]<|tool_call_end|>\n"
+        "Rules:\n"
+        "- String arguments use single or double quotes; numbers, booleans (True/False) and lists are written directly\n"
+        "- When you finish calling tools, give your final answer in normal prose\n"
+        "- If no tool is needed, just answer directly\n");
     #undef APP
 }

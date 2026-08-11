@@ -23,6 +23,9 @@
 
 #define A_MAGIC "GGUF"
 #define A_F32   0
+#define A_F16   1
+#define A_Q4_0  2
+#define A_Q6_K  14
 #define A_Q1_0  41
 
 typedef struct { const uint8_t *p, *end; int err; } areader_t;
@@ -118,6 +121,9 @@ static int a_scan(const char *path, ascant_t *s, char *err, size_t errlen) {
         size_t bs, blk;
         switch (typ) {
         case A_F32:   bs = 4;            blk = 1;   break;
+        case A_F16:   bs = 2;            blk = 1;   break;
+        case A_Q4_0:  bs = 18;           blk = 32;  break;   /* fp16 scale + 16 B nibbles */
+        case A_Q6_K:  bs = 210;          blk = 256; break;   /* ql[128]+qh[64]+scales[16]+d */
         case A_Q1_0:  bs = 18;           blk = 128; break;   /* fp16 scale + 16 sign bytes */
         default:
             snprintf(err, errlen, "tensor %u: unsupported type %u", i, typ);

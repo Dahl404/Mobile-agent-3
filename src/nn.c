@@ -51,6 +51,18 @@ static int g_pool_active = 0;
 
 void qma_pool_set_max(int n) { g_pool_active = n < 0 ? 0 : n; }
 
+/* stop the pool workers (they run forever otherwise and keep the process
+   alive after main returns — one-shot exits turned into zombies) */
+void qma_pool_stop(void) {
+    if (!g_pool_ready) return;
+    g_pool.stop = 1;
+    pthread_mutex_lock(&g_pool.mu);
+    pthread_cond_broadcast(&g_pool.cv);
+    pthread_mutex_unlock(&g_pool.mu);
+    for (int i = 0; i < g_pool.n; i++) pthread_join(g_pool.th[i], NULL);
+    g_pool_ready = 0;
+}
+
 typedef struct { pool_t *p; int me; } pool_arg_t;
 
 static void *pool_worker(void *argp) {

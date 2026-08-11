@@ -35,7 +35,6 @@
 #include "json.h"
 #include "toolparse.h"
 #include "tools.h"
-#include "grammar.h"
 #include "thermal.h"
 #include "selfctx.h"
 #include "intern.h"
@@ -48,11 +47,10 @@ static int g_threads = 8, g_ctx = 65536, g_prefetch = 4;
 static float g_temp = 0.8f, g_top_p = 0.95f, g_repeat = 1.15f;
 static int g_top_k = 20;
 static float g_eos_penalty = 1.5f;
-/* diagnostic toggle: QMA_NOGRAMMAR=1 disables the tool-call grammar mask */
-static int g_no_grammar = -1;   /* -1 = detect env, then 0/1 */
 static int g_enable_thinking = 1;
 static int g_use_color = 0;
 static int g_reset = 0;
+static int g_no_breed = 0;   /* --no-breed: run with the external model file */
 static int g_selftest = 0;
 
 static double now_s2(void) {
@@ -890,7 +888,7 @@ static void session_init(void) {
 static void ingest_system_prompt(void) {
     static char sys_wrapped[270000];   /* one-time boot ingest; BSS, not stack */
     snprintf(sys_wrapped, sizeof(sys_wrapped),
-             "<|im_start|>system\n%s<|im_end|>\n", g_system_prompt);
+             "<|startoftext|><|im_start|>system\n%s<|im_end|>\n", g_system_prompt);
     int *ids = malloc(sizeof(int) * 262144);
     float *logits = malloc(sizeof(float) * N_VOCAB);
     if (ids && logits) {
@@ -950,6 +948,27 @@ static void print_content(gen_result_t *res, const char *s, size_t n) {
     }
 }
 
+/* strip LFM2.5's CONTINUE_FINAL_MESSAGE_TAG (emitted as plain text when
+   the model keeps the assistant message open after tool calls) from a
+   buffer before display. Returns the new length. */
+static size_t strip_cfm_tag(char *s, size_t n) {
+    static const char tag[] = "CONTINUE_FINAL_MESSAGE_TAG";
+    const size_t tl = sizeof(tag) - 1;
+    char *out = s;
+    size_t i = 0;
+    while (i < n) {
+        if (i + tl <= n && memcmp(s + i, tag, tl) == 0) {
+            i += tl;
+            /* also swallow one trailing space */
+            if (i < n && s[i] == ' ') i++;
+            continue;
+        }
+        *out++ = s[i++];
+    }
+    return (size_t)(out - s);
+}
+
+    
 static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
                           gen_result_t *res) {
     memset(res, 0, sizeof(*res));
@@ -998,72 +1017,13 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
         int cand_ids[40];
         float cand_lgs[40];
         int nc = sampler_candidates(N_VOCAB, logits, &sp, cand_ids, cand_lgs, 40);
-        int id = -2;
-        /* QMA_NOGRAMMAR=1 disables the tool-call grammar constraint entirely
-           (diagnostic: lets the model emit anything so malformed-call
-           behaviour can be compared against a free run) */
-        if (nc > 0 && tool_mode && !g_no_grammar) {
-            /* build the grammar state ONCE per token, then test each
-               candidate against it (avoids replaying the whole open call
-               per candidate) */
-            gpos_t gst;
-            const int gopen = grammar_tool_open_state(m, ans, ans_len, &gst);
-            for (int ci = 0; ci < nc; ci++) {
-                if (cand_lgs[ci] <= -1e29f) continue;             /* already masked */
-                if (m->tok_type[cand_ids[ci]] & 4) {              /* control tokens */
-                    cand_lgs[ci] = -1e30f;
-                    continue;
-                }
-                /* gopen: 1 = constrain per candidate, -1 = open call already
-                   invalid (reject all), 0 = no open call (no constraint) */
-                if (gopen == -1 || (gopen == 1 &&
-                    !grammar_tool_token_from_state(&gst, m, cand_ids[ci])))
-                    cand_lgs[ci] = -1e30f;                        /* grammar rejects */
-            }
-            id = sampler_pick(&sp, cand_ids, cand_lgs, nc, g_top_p);
-            if (id < 0 && gopen == 1) {
-                /* every top-k candidate was grammar-masked (the model's
-                   next-token distribution had no legal continuation in the
-                   window). Do NOT fall back to the masked top token — that
-                   would inject an illegal char and corrupt the call (the
-                   old sampler returned ids[0] here, which let malformed
-                   calls like '</func_name=...>' through and then ran away
-                   emitting garbage forever). Instead emit the best LEGAL
-                   token from the full vocab — rare, so the scan cost is
-                   fine. */
-                int legal = -1;
-                float best = -1e30f;
-                for (int v = 0; v < m->n_vocab; v++) {
-                    if (m->tok_type[v] & 4) continue;              /* control */
-                    if (logits[v] <= best) continue;
-                    if (grammar_tool_token_from_state(&gst, m, v)) {
-                        best = logits[v];
-                        legal = v;
-                    }
-                }
-                id = legal;
-            }
-            if (id < 0) {
-                /* open call is hopeless (state invalid or nothing legal in
-                   the whole vocab): end the turn cleanly instead of
-                   streaming garbage — the caller's had_tool_mode &&
-                   n_calls==0 path reports the dropped attempt */
-                id = (int)m->id_im_end;
-                if (id < 0 || id >= m->n_vocab) break;
-            }
-        } else {
-            id = nc > 0 ? sampler_pick(&sp, cand_ids, cand_lgs, nc, g_top_p) : 0;
-        }
+        int id = nc > 0 ? sampler_pick(&sp, cand_ids, cand_lgs, nc, g_top_p) : 0;
         if (id < 0 || id >= N_VOCAB) break;
-        if (id == (int)m->id_im_end || (m->tok_type[id] & 4)) {
-            if (id == (int)m->id_im_end) {
-                qma_eval(m, &g_rs, &id, 1, logits, g_threads, g_prefetch, 0);
-            } else {
-                /* non-im_end control token: close the assistant frame so the
-                   next delta appends a clean <|im_start|>user boundary */
-                int ie = (int)m->id_im_end;
-                if (ie > 0) qma_eval(m, &g_rs, &ie, 1, logits, g_threads, g_prefetch, 0);
-            }
+        /* end of turn is ONLY <|im_end|> (the eos). Other special tokens
+           (<|tool_call_start|>/<|tool_call_end|>, <think>, im_start) are
+           legitimately mid-stream in LFM2.5 — never end on them. */
+        if (id == (int)m->id_im_end) {
+            qma_eval(m, &g_rs, &id, 1, logits, g_threads, g_prefetch, 0);
             break;
         }
         char piece[4096];
@@ -1119,14 +1079,11 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
                 ans[ans_len] = 0;
             }
             print_piece(piece);
-            /* process blocks */
+            /* process blocks (LFM2.5 pythonic calls; parser handles the
+               whole <|tool_call_start|>[...]<|tool_call_end|> block incl.
+               echo suppression) */
             for (;;) {
-                const char *base = ans + (tool_scan <= ans_len ? tool_scan : ans_len);
-                const char *t0 = strstr(base, "<tool_call>");
-                if (!t0) break;
-                const char *tend = strstr(t0 + strlen("<tool_call>"), "</tool_call>");
-                if (!tend) break;              /* open: wait for more tokens */
-                const char *after = t0;
+                const char *after = ans + tool_scan;
                 tool_call_t tc;
                 int r = parse_one_tool_call(ans, &after, &tc);
                 if (r == 1) {
@@ -1142,10 +1099,12 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
                         printf("\n⬡ %s(%s)\n", tc.name, tc.args);
                         c_reset(); c_dim();
                     }
+                    tool_scan = (size_t)(after - ans);
+                    continue;
                 }
-                /* r == -1: malformed — dropped (never executed) */
+                /* 0 = block done or still open (wait); -1 = malformed, skipped */
                 tool_scan = (size_t)(after - ans);
-                if (r != 0) continue;
+                if (r == -1) continue;
                 break;
             }
         } else {
@@ -1174,7 +1133,7 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
             } else {
                 ans_scan = ans_len;   /* no rewind: cursor = current end */
             }
-            char *tc = strstr(ans + (stray ? 0 : as), "<tool_call>");
+            char *tc = strstr(ans + (stray ? 0 : as), "<|tool_call_start|>");
             if (tc) {
                 size_t pre = (size_t)(tc - ans);
                 if (pre > 0) {
@@ -1225,13 +1184,10 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
         return 0;
     }
 
-    /* finalize: flush any complete blocks, then remaining content */
+/* finalize: flush any complete blocks, then remaining content */
     if (tool_mode) {
         for (;;) {
-            const char *base = ans + (tool_scan <= ans_len ? tool_scan : ans_len);
-            const char *t0 = strstr(base, "<tool_call>");
-            if (!t0) break;
-            const char *after = t0;
+            const char *after = ans + tool_scan;
             tool_call_t tc;
             int r = parse_one_tool_call(ans, &after, &tc);
             if (r == 1) {
@@ -1245,10 +1201,16 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
                     printf("\n⬡ %s(%s)\n", tc.name, tc.args);
                     c_reset();
                 }
+                tool_scan = (size_t)(after - ans);
+                continue;
             }
             tool_scan = (size_t)(after - ans);
+            if (r == -1) continue;
+            break;
         }
     } else if (thinking_done && ans_len > 0) {
+        ans_len = strip_cfm_tag(ans, ans_len);
+        ans[ans_len] = 0;
         size_t el = u8_safe_len(ans, ans_len);
         if (el > 0) print_content(res, ans, el);
     }
@@ -1280,11 +1242,13 @@ static int build_tool_delta(char *buf, size_t buflen,
     size_t o = 0;
     #define APP(...) do { int w = snprintf(buf + o, buflen - o, __VA_ARGS__); \
         if (w < 0 || (size_t)w >= buflen - o) return -1; o += (size_t)w; } while (0)
-    APP("<|im_start|>user\n");
-    if (note && note[0]) APP("<tool_response>\n%s\n</tool_response>", note);
+    /* LFM2.5 fold-back: an interactive note comes back as a user message;
+       tool results come back as tool-role messages (NOT <tool_response>
+       wrappers — LFM2.5 dropped those) */
+    if (note && note[0]) APP("<|im_start|>user\n%s<|im_end|>\n", note);
     for (int i = 0; i < n; i++)
-        APP("<tool_response>\n%s\n</tool_response>", results[i]);
-    APP("<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        APP("<|im_start|>tool\n%s<|im_end|>\n", results[i]);
+    APP("<|im_start|>assistant\n<think>\n");
     #undef APP
     return (int)o;
 }
@@ -1446,6 +1410,7 @@ static void usage(const char *prog) {
         "  --workdir <dir>  working directory for tools (default: cwd)\n"
         "  --reset        wipe the persistent context and start fresh\n"
         "  --no-color     disable ANSI colors\n"
+        "  --no-breed     run with the external model file (skip self-embedding)\n"
         "  -h            help\n"
         "\ninteractive commands: /exit /quit /reset /clear\n",
         prog, DEFAULT_MODEL);
@@ -1556,11 +1521,11 @@ int main(int argc, char **argv) {
             export_dir = argv[++i];
         }
         else if (strcmp(argv[i], "--no-color") == 0) g_use_color = 0;
+        else if (strcmp(argv[i], "--no-breed") == 0) g_no_breed = 1;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); usage(argv[0]); return 1; }
     }
 
-    g_no_grammar = getenv("QMA_NOGRAMMAR") != NULL;   /* diagnostic toggle */
     g_use_color = isatty(1) && isatty(0);  /* ANSI only on a real terminal */
     g_stdin_tty = isatty(0);               /* ESC snoop + prompt only on a tty */
     if (g_workdir[0]) {
@@ -1630,7 +1595,7 @@ int main(int argc, char **argv) {
     {
         selfctx_hdr_t h;
         int embedded = (selfctx_detect(g_self_exe, &h) && h.model_size > 0);
-        if (!embedded && !g_selftest) {   /* --selftest never breeds */
+        if (!embedded && !g_selftest && !g_no_breed) {   /* --selftest / --no-breed never breed */
             char aerr[512] = "";
             fprintf(stderr, "qma: no embedded model — aligning %s, then breeding a new base executable…\n",
                     g_model_path);
@@ -1759,6 +1724,7 @@ int main(int argc, char **argv) {
         finish_session();
         runstate_free(&g_rs);
         qma_free(&g_model);
+        qma_pool_stop();
         return 0;
     }
 
@@ -1799,5 +1765,6 @@ int main(int argc, char **argv) {
     finish_session();
     runstate_free(&g_rs);
     qma_free(&g_model);
+    qma_pool_stop();
     return 0;
 }

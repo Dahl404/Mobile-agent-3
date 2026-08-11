@@ -1,276 +1,334 @@
-/* toolparse.c — native <tool_call> XML parsing with JSON validation.
- * See toolparse.h. Robustness rules: param_close() only accepts a
- * </parameter> when the value so far round-trips to valid JSON (a truncated
- * scalar never closes a parameter), and the assembled args must pass
- * json_valid() before a call is returned.
+/* toolparse.c — LFM2.5 pythonic tool-call parser.
+ *
+ * The model emits its tool calls as a Python list of function calls inside
+ * sentinel tokens:
+ *
+ *   <|tool_call_start|>[get_weather(location="Paris", units='metric'),
+ *                       search(query="news")]<|tool_call_end|>
+ *
+ * The inner text is a Python expression (vLLM parses it with ast.parse);
+ * values are Python literals ('single'/"double" quoted strings with
+ * escapes, numbers, True/False/None, lists, dicts). Call names may be
+ * dotted (a.b.c(...)). We convert each call into a JSON arguments object
+ * (tools.c consumes args via json_parse).
+ *
+ * Echo quirk (vLLM _strip_echo): LFM2.5 frequently re-emits the call body
+ * after <|tool_call_end|>, capped by a second <|tool_call_end|>. Everything
+ * through the last orphan end token is model garbage, not content.
+ *
+ * No grammar masking: the model is reliable at its own format (per the
+ * ma3 scope decision — mask_tool_grammar is a no-op).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+#include <ctype.h>
 #include "qma.h"
 #include "json.h"
 #include "toolparse.h"
 
 #define MAX_TOOL_ARGS 64
 
-/* length-bounded scalar lookahead: does s[0..len) look like a bare JSON
-   scalar (number / bool / null / string / array / object)? */
-static int looks_scalar_bounded(const char *s, size_t len) {
-    size_t i = 0;
-    while (i < len && (s[i]==' '||s[i]=='\t'||s[i]=='\n'||s[i]=='\r')) i++;
-    if (i >= len) return 0;
-    if (s[i] == '"' || s[i] == '{' || s[i] == '[') return 1;
-    {
-        const char *p = s + i;
-        const char *e = s + len;
-        if (p < e && *p == '-') p++;
-        int digits = 0;
-        while (p < e && *p >= '0' && *p <= '9') { p++; digits++; }
-        if (p < e && *p == '.') { p++; while (p < e && *p >= '0' && *p <= '9') p++; }
-        if (p < e && (*p=='e'||*p=='E')) { p++; if (p < e && (*p=='+'||*p=='-')) p++; while (p < e && *p>='0'&&*p<='9') p++; }
-        if (digits > 0 && p == e) return 1;
+#define TS "<|tool_call_start|>"
+#define TE "<|tool_call_end|>"
+
+/* ---------------- small helpers ---------------- */
+
+static int is_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+/* length of s[0..len) that forms complete UTF-8 characters */
+size_t u8_safe_len(const char *s, size_t len) {
+    size_t i = 0, last = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        int cl = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+        if (i + cl > len) break;
+        i += cl;
+        last = i;
     }
-    if (len - i == 4 && strncasecmp(s+i, "true", 4) == 0) return 1;
-    if (len - i == 5 && strncasecmp(s+i, "false", 5) == 0) return 1;
-    if (len - i == 4 && (strncasecmp(s+i, "null", 4) == 0 ||
-                         strncasecmp(s+i, "none", 4) == 0)) return 1;
+    return last;
+}
+
+/* grammar masking is intentionally a no-op for LFM2.5 */
+void mask_tool_grammar(const qma_t *m, float *logits, const char *ans, size_t ans_len) {
+    (void)m; (void)logits; (void)ans; (void)ans_len;
+}
+
+/* ---------------- Python literal -> JSON ---------------- */
+
+/* Parse a Python literal starting at *pp; write its JSON form into the
+ * output cursor *op (bounded by oe). Advances *pp and *op past the value.
+ * Strings handle escapes; lists/dicts recurse. Returns 0 or -1. */
+static int py_literal_to_json(const char **pp, char **op, char *oe) {
+    const char *p = skip_ws(*pp);
+    char *o = *op;
+
+#define EMIT(c) do { if (o + 1 >= oe) return -1; *o++ = (c); } while (0)
+#define EMITS(s) do { const char *_s = (s); while (*_s) { if (o + 1 >= oe) return -1; *o++ = *_s++; } } while (0)
+
+    if (*p == '\'' || *p == '"') {
+        char q = *p++;
+        EMIT('"');
+        while (*p && *p != q) {
+            if (*p == '\\') {
+                p++;
+                char c = *p;
+                switch (c) {
+                    case 'n': EMITS("\\n"); break;
+                    case 't': EMITS("\\t"); break;
+                    case 'r': EMITS("\\r"); break;
+                    case '\\': EMITS("\\\\"); break;
+                    case '\'': EMITS("\\'"); break;
+                    case '"': EMITS("\\\""); break;
+                    case 'u': {
+                        if (isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                            isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                            EMITS("\\u");
+                            EMIT(p[1]); EMIT(p[2]); EMIT(p[3]); EMIT(p[4]);
+                            p += 4;
+                        } else return -1;
+                        break;
+                    }
+                    default: return -1;
+                }
+                p++;
+            } else {
+                switch (*p) {
+                    case '"': EMITS("\\\""); p++; break;
+                    case '\\': EMITS("\\\\"); p++; break;
+                    case '\n': EMITS("\\n"); p++; break;
+                    case '\r': EMITS("\\r"); p++; break;
+                    case '\t': EMITS("\\t"); p++; break;
+                    default: EMIT(*p++);
+                }
+            }
+        }
+        if (*p != q) return -1;
+        p++;
+        EMIT('"');
+    } else if (*p == '[') {
+        p++;
+        EMIT('[');
+        int first = 1;
+        for (;;) {
+            p = skip_ws(p);
+            if (*p == ']') { p++; break; }
+            if (!first) {
+                if (*p != ',') return -1;
+                p = skip_ws(p + 1);
+                if (*p == ']') { p++; break; }
+                EMIT(',');
+            }
+            if (py_literal_to_json(&p, &o, oe) != 0) return -1;
+            first = 0;
+        }
+        EMIT(']');
+    } else if (*p == '{') {
+        /* dict: {k: v, ...} — keys are identifiers or strings */
+        p++;
+        EMIT('{');
+        int first = 1;
+        for (;;) {
+            p = skip_ws(p);
+            if (*p == '}') { p++; break; }
+            if (!first) {
+                if (*p != ',') return -1;
+                p = skip_ws(p + 1);
+                if (*p == '}') { p++; break; }
+            }
+            if (!first) EMIT(',');
+            /* key */
+            if (*p == '\'' || *p == '"') {
+                if (py_literal_to_json(&p, &o, oe) != 0) return -1;
+            } else if (is_ident_char(*p)) {
+                const char *ks = p;
+                while (is_ident_char(*p)) p++;
+                EMIT('"');
+                for (const char *k = ks; k < p; k++) EMIT(*k);
+                EMIT('"');
+            } else return -1;
+            p = skip_ws(p);
+            if (*p != ':') return -1;
+            p++;
+            if (py_literal_to_json(&p, &o, oe) != 0) return -1;
+            first = 0;
+        }
+        EMIT('}');
+    } else if (*p == '-' || isdigit((unsigned char)*p)) {
+        const char *ns = p;
+        if (*p == '-') p++;
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p == '.') { p++; while (isdigit((unsigned char)*p)) p++; }
+        if (*p == 'e' || *p == 'E') {
+            p++;
+            if (*p == '+' || *p == '-') p++;
+            while (isdigit((unsigned char)*p)) p++;
+        }
+        while (o < oe && ns < p) *o++ = *ns++;
+        if (o >= oe) return -1;
+    } else if (strncmp(p, "True", 4) == 0 && !is_ident_char(p[4])) { p += 4; EMITS("true"); }
+    else if (strncmp(p, "False", 5) == 0 && !is_ident_char(p[5])) { p += 5; EMITS("false"); }
+    else if (strncmp(p, "None", 4) == 0 && !is_ident_char(p[4])) { p += 4; EMITS("null"); }
+    else return -1;
+#undef EMIT
+#undef EMITS
+
+    *pp = p;
+    *op = o;
     return 0;
 }
 
-/* A parameter value round-trips to valid JSON iff it is a bare JSON scalar
-   (emitted bare) or arbitrary text (emitted quoted). */
-/* The model's tool-call XML markers must NEVER appear inside a parameter
-   value. When the model re-drafts mid-answer (stray </think>) or cascades
-   nested calls, the garbage ends up in a value — accepting it as "text"
-   shipped broken calls (observed: a ls call whose path was a whole nested
-   <tool_call> block). Any of these markers makes the value invalid, so the
-   parameter never closes there and the call is dropped instead. */
-static const char *const XML_MARKERS[] = {
-    "<tool_call>", "</tool_call>", "<function=", "</function>",
-    "<parameter=", "</parameter>", "<think>", "</think>",
-};
-static int has_xml_marker(const char *s, size_t len) {
-    for (int i = 0; i < 8; i++) {
-        size_t ml = strlen(XML_MARKERS[i]);
-        if (len >= ml) {
-            for (size_t j = 0; j + ml <= len; j++)
-                if (memcmp(s + j, XML_MARKERS[i], ml) == 0) return 1;
+/* ---------------- call parsing ---------------- */
+
+/* Parse ONE function call: [dotted.]name(key=value, ...).
+ * `p` points at the name. Writes name + JSON args into tc.
+ * On success advances *pp past the closing ')'. Returns 0, or -1 if the
+ * call is malformed/incomplete (value missing, brackets unbalanced). */
+static int parse_one_call(const char **pp, tool_call_t *tc) {
+    const char *p = skip_ws(*pp);
+    /* name (dotted identifiers) */
+    char name[256];
+    size_t nl = 0;
+    while (is_ident_char(*p) || *p == '.') {
+        if (nl + 1 >= sizeof(name)) return -1;
+        name[nl++] = *p++;
+    }
+    if (nl == 0) return -1;
+    name[nl] = 0;
+    p = skip_ws(p);
+    if (*p != '(') return -1;
+    p++; /* ( */
+    /* args */
+    char args[16384];
+    size_t al = 0;
+    int first = 1;
+    int any = 0;
+    p = skip_ws(p);
+    if (*p == ')') { p++; /* no args */ }
+    else {
+        for (;;) {
+            p = skip_ws(p);
+            if (*p == ')') { p++; break; }
+            if (!first) {
+                if (*p != ',') return -1;
+                p = skip_ws(p + 1);
+                if (*p == ')') { p++; break; }  /* trailing comma */
+            }
+            /* key = value */
+            const char *ks = p;
+            while (is_ident_char(*p)) p++;
+            if (p == ks) return -1;
+            size_t kl = (size_t)(p - ks);
+            p = skip_ws(p);
+            if (*p != '=') return -1;
+            p = skip_ws(p + 1);
+            if (*p == 0 || *p == ')' || *p == ',') return -1;  /* missing value */
+            /* append "key": <json value> (comma separates args) */
+            if (al + kl + 5 >= sizeof(args)) return -1;
+            if (!first) args[al++] = ',';
+            args[al++] = '"';
+            memcpy(args + al, ks, kl); al += kl;
+            args[al++] = '"'; args[al++] = ':';
+            {
+                char vbuf[8192];
+                char *vo = vbuf;
+                if (py_literal_to_json(&p, &vo, vbuf + sizeof(vbuf)) != 0) return -1;
+                size_t vl = (size_t)(vo - vbuf);
+                if (al + vl + 1 >= sizeof(args)) return -1;
+                memcpy(args + al, vbuf, vl); al += vl;
+            }
+            first = 0;
+            any = 1;
         }
     }
+    args[al] = 0;
+    /* wrap in JSON object */
+    {
+        char obj[16400];
+        snprintf(obj, sizeof(obj), "{%s}", args);
+        if (strlen(obj) + 1 > sizeof(tc->args)) return -1;
+        snprintf(tc->name, sizeof(tc->name), "%s", name);
+        snprintf(tc->args, sizeof(tc->args), "%s", obj);
+    }
+    (void)any;
+    *pp = p;
     return 0;
 }
 
-static int val_roundtrips_valid(const char *s, size_t len) {
-    if (len == 0) return 1;
-    if (has_xml_marker(s, len)) return 0;
-    if (looks_scalar_bounded(s, len)) {
-        /* Python-style bool literals (True/False/None) are normalized to
-           JSON at build time — accept them here so the parameter closes */
-        if ((len == 4 && (strncasecmp(s, "true", 4) == 0 ||
-                          strncasecmp(s, "none", 4) == 0)) ||
-            (len == 5 && strncasecmp(s, "false", 5) == 0))
-            return 1;
-        /* bounded json_valid: reuse the tree parser on a NUL-terminated copy */
-        char tmp[16384];
-        if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
-        memcpy(tmp, s, len); tmp[len] = 0;
-        return json_valid(tmp);
-    }
-    return 1;
-}
+/* ---------------- entry point ---------------- */
 
-/* Find the </parameter> close for the value at vstart: the FIRST close after
- * which the value round-trips to valid JSON. Returns NULL when none. */
-static const char *param_close(const char *vstart, const char *end) {
-    const char *scan = vstart;
-    for (;;) {
-        const char *c = strstr(scan, "</parameter>");
-        if (!c || (end && c > end)) return NULL;
-        size_t vl = (size_t)(c - vstart);
-        while (vl > 0 && (vstart[vl-1]=='\n'||vstart[vl-1]=='\r'||
-                          vstart[vl-1]==' '||vstart[vl-1]=='\t')) vl--;
-        if (val_roundtrips_valid(vstart, vl)) return c;
-        scan = c + strlen("</parameter>");
-    }
-}
-
+/* Parse ONE complete LFM2.5 tool call block.
+ * *ppos may point at the '<|tool_call_start|>' sentinel OR anywhere inside
+ * the block (after a previously parsed call). Advanced past the call (r=1)
+ * or past the closing '<|tool_call_end|>' + any echo (r=0, block done).
+ * Returns:
+ *    1  one call parsed into tc; *ppos advanced past it (inside the block)
+ *    0  block closed (all calls consumed) or still open — no call ready
+ *   -1  malformed block (skipped past the end sentinel)
+ */
 int parse_one_tool_call(const char *text, const char **ppos, tool_call_t *tc) {
     const char *p = *ppos;
-    const char *body = p + strlen("<tool_call>");
-    const char *end = strstr(body, "</tool_call>");
-    if (!end) return 0;                     /* still open */
-    *ppos = end + strlen("</tool_call>");
-    tc->name[0] = 0;
-    tc->args[0] = 0;
-    const char *fn = strstr(body, "<function=");
-    if (!fn || fn >= end) return -1;
-    const char *fn_end = strchr(fn + strlen("<function="), '>');
-    if (!fn_end || fn_end >= end) return -1;
-    size_t nlen = (size_t)(fn_end - (fn + strlen("<function=")));
-    if (nlen >= sizeof(tc->name)) nlen = sizeof(tc->name) - 1;
-    memcpy(tc->name, fn + strlen("<function="), nlen);
-    tc->name[nlen] = 0;
-    if (tc->name[0] == 0) return -1;
-    /* parameters: <parameter=KEY>\nVALUE\n</parameter> */
-    char (*keys)[256] = malloc((size_t)MAX_TOOL_ARGS * 256);
-    char (*vals)[16384] = malloc((size_t)MAX_TOOL_ARGS * 16384);
-    if (!keys || !vals) { free(keys); free(vals); return -1; }
-    int na = 0, bad = 0;
-    const char *q = fn_end + 1;
-    while (na < MAX_TOOL_ARGS) {
-        const char *pm = strstr(q, "<parameter=");
-        if (!pm || pm >= end) break;
-        const char *pm_end = strchr(pm + strlen("<parameter="), '>');
-        if (!pm_end || pm_end >= end) break;
-        size_t klen = (size_t)(pm_end - (pm + strlen("<parameter=")));
-        if (klen >= 256) klen = 255;
-        memcpy(keys[na], pm + strlen("<parameter="), klen);
-        keys[na][klen] = 0;
-        const char *vstart = pm_end + 1;
-        while (*vstart == '\n' || *vstart == '\r') vstart++;
-        const char *vclose = param_close(vstart, end);
-        if (!vclose) { bad = 1; break; }    /* truncated value: malformed */
-        size_t vlen = (size_t)(vclose - vstart);
-        while (vlen > 0 && (vstart[vlen-1]=='\n'||vstart[vlen-1]=='\r'||
-                            vstart[vlen-1]==' '||vstart[vlen-1]=='\t')) vlen--;
-        if (vlen >= 16384) vlen = 16383;
-        memcpy(vals[na], vstart, vlen);
-        vals[na][vlen] = 0;
-        na++;
-        q = vclose + strlen("</parameter>");
+    const char *te = strstr(p, TE);
+    const char *ts = strstr(p, TS);
+    int in_block;
+    if (!ts) {
+        if (!te) return 0;                 /* no block ahead at all */
+        in_block = 1;                       /* TE ahead, TS behind us */
+    } else if (te && te < ts) {
+        return 0;                           /* past the previous block */
+    } else {
+        in_block = 0;                       /* at the start sentinel */
     }
-    if (bad) { free(keys); free(vals); return -1; }
-    /* build JSON arguments {"k":v,...} */
+
+    const char *q = in_block ? p : ts + strlen(TS);
+    const char *end = te ? te : strstr(q, TE);
+
+    /* skip to the list body: '[' once, then separators */
+    q = skip_ws(q);
+    if (!in_block && *q == '[') q = skip_ws(q + 1);
+    else if (*q == ',') q = skip_ws(q + 1);
+
+    if (*q == ']' || *q == 0 || (end && q >= end)) {
+        /* block content exhausted (or still streaming) */
+        if (!end) {
+            /* still open — nothing complete yet; keep ppos so we re-scan */
+            *ppos = p;
+            return 0;
+        }
+        /* block closed: advance past the end sentinel + strip echo */
+        const char *after_end = end + strlen(TE);
+        /* echo suppression: if another end sentinel follows (echoed body),
+           skip everything through the LAST orphan end token */
+        const char *e2 = strstr(after_end, TE);
+        if (e2) {
+            const char *last = e2;
+            const char *e3 = strstr(e2 + strlen(TE), TE);
+            while (e3) { last = e3; e3 = strstr(e3 + strlen(TE), TE); }
+            *ppos = last + strlen(TE);
+        } else {
+            *ppos = after_end;
+        }
+        return 0;
+    }
+
+    /* we're inside the block and there is content: parse one call */
     {
-        size_t pos = 0, cap = sizeof(tc->args);
-        int w = snprintf(tc->args, cap, "{");
-        if (w > 0) pos = (size_t)w;
-        for (int i = 0; i < na; i++) {
-            char key_esc[1600], val_esc[131072];
-            json_quote_escape(keys[i], key_esc, sizeof(key_esc));
-            if (looks_scalar_bounded(vals[i], strlen(vals[i]))) {
-                /* normalize Python-style bool literals to JSON */
-                if (strcasecmp(vals[i], "true") == 0)
-                    snprintf(val_esc, sizeof(val_esc), "true");
-                else if (strcasecmp(vals[i], "false") == 0)
-                    snprintf(val_esc, sizeof(val_esc), "false");
-                else if (strcasecmp(vals[i], "null") == 0 ||
-                         strcasecmp(vals[i], "none") == 0)
-                    snprintf(val_esc, sizeof(val_esc), "null");
-                else
-                    snprintf(val_esc, sizeof(val_esc), "%s", vals[i]);
-            } else
-                json_quote_escape(vals[i], val_esc, sizeof(val_esc));
-            w = snprintf(tc->args + pos, cap - pos, "%s%s:%s", i ? "," : "", key_esc, val_esc);
-            if (w < 0 || (size_t)w >= cap - pos) break;
-            pos += (size_t)w;
+        const char *call_start = q;
+        if (parse_one_call(&call_start, tc) != 0) {
+            /* malformed — if the block is complete, it's a bad call */
+            if (end) { *ppos = end + strlen(TE); return -1; }
+            *ppos = p;
+            return 0;   /* incomplete: wait for more */
         }
-        if (pos + 1 < cap) { tc->args[pos++] = '}'; tc->args[pos] = 0; }
+        /* advance past this call: leave at ',' or ']' for the next iteration */
+        *ppos = skip_ws(call_start);
+        return 1;
     }
-    free(keys); free(vals);
-    if (!json_valid(tc->args)) return -1;   /* refuse malformed args */
-    return 1;
-}
-
-/* Grammar-constrained sampling during an open tool call (the llama.cpp
-   approach: mask illegal tokens at every step so the model CANNOT produce
-   a malformed call, instead of parsing garbage after the fact).
-
-   While a <tool_call> block is open:
-   - control tokens (<|im_end|> etc) are forbidden (existing fix),
-   - the single-token tags <think> </think> <tool_call> <tool_response>
-     </tool_response> are forbidden — the observed re-draft/cascade
-     failures were exactly these tokens appearing mid-call (</tool_call>
-     stays allowed so the call can close),
-   - inside an open parameter value, '<' and '>' tokens are forbidden
-     while the value is an INCOMPLETE JSON structure (so a nested
-     <function=/<parameter= can never appear, and the value must finish
-     before </parameter> is reachable). Bare-text values and closed JSON
-     keep '<' so the close tag stays reachable — no deadlock. */
-
-/* value constraint: 0 = '<' allowed, 2 = '<'/'>' forbidden */
-static int value_lt_state(const char *ans, size_t ans_len) {
-    const char *e = ans + ans_len;
-    /* the open block: last "<tool_call>" with no "</tool_call>" after */
-    const char *tc = NULL, *p = ans;
-    while ((p = strstr(p, "<tool_call>")) != NULL) {
-        const char *close = strstr(p + strlen("<tool_call>"), "</tool_call>");
-        if (!close || close >= e) { tc = p; break; }
-        p = close + strlen("</tool_call>");
-    }
-    if (!tc) return 0;
-    /* the last "<parameter=" in the block with no "</parameter>" after */
-    const char *pm = NULL, *q = tc;
-    while ((q = strstr(q, "<parameter=")) != NULL && q < e) {
-        const char *pc = strstr(q + strlen("<parameter="), "</parameter>");
-        if (!pc || pc >= e) { pm = q; break; }
-        q = pc + strlen("</parameter>");
-    }
-    if (!pm) return 0;
-    const char *vstart = strchr(pm + strlen("<parameter="), '>');
-    if (!vstart || vstart >= e) return 0;
-    vstart++;
-    while (vstart < e && (*vstart == '\n' || *vstart == '\r')) vstart++;
-    const char *vend = strstr(vstart, "</parameter>");
-    if (vend && vend < e) return 0;   /* value already closed */
-    size_t vlen = (size_t)(e - vstart);
-    size_t i = 0;
-    while (i < vlen && (vstart[i]==' '||vstart[i]=='\t')) i++;
-    if (i >= vlen) return 0;          /* empty value */
-    char c = vstart[i];
-    if (c == '"') {
-        /* in-string (odd unescaped quotes): '<' is legal string content */
-        int in_str = 0, esc = 0;
-        for (size_t j = 0; j < vlen; j++) {
-            if (esc) { esc = 0; continue; }
-            if (vstart[j] == '\\') { esc = 1; continue; }
-            if (vstart[j] == '"') in_str = !in_str;
-        }
-        if (in_str) return 0;
-        /* closed: complete JSON string -> '<' allowed (close reachable) */
-        char tmp[16384];
-        size_t n = vlen; if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
-        memcpy(tmp, vstart, n); tmp[n] = 0;
-        return json_valid(tmp) ? 0 : 2;
-    }
-    if (c == '[' || c == '{' || c == '-' || (c >= '0' && c <= '9')) {
-        char tmp[16384];
-        size_t n = vlen; if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
-        memcpy(tmp, vstart, n); tmp[n] = 0;
-        return json_valid(tmp) ? 0 : 2;
-    }
-    return 0;   /* bare text: '<' allowed so the close tag stays reachable */
-}
-
-void mask_tool_grammar(const qma_t *m, float *logits, const char *ans, size_t ans_len) {
-    int vs = value_lt_state(ans, ans_len);
-    for (int i = 0; i < m->n_vocab; i++) {
-        if (m->tok_type[i] & 4) { logits[i] = -1e30f; continue; }   /* control */
-        if (m->tok_type[i] & 8) {
-            /* think/tool tags are single tokens — forbidden mid-call,
-               except </tool_call> which closes the block */
-            const char *t = m->tok_text[i];
-            if (t && (strcmp(t, "<think>") == 0 || strcmp(t, "</think>") == 0 ||
-                      strcmp(t, "<tool_call>") == 0 ||
-                      strcmp(t, "<tool_response>") == 0 ||
-                      strcmp(t, "</tool_response>") == 0))
-                logits[i] = -1e30f;
-            continue;
-        }
-        if (vs == 2 && m->tok_text[i] &&
-            (strchr(m->tok_text[i], '<') || strchr(m->tok_text[i], '>')))
-            logits[i] = -1e30f;
-    }
-}
-
-size_t u8_safe_len(const char *s, size_t len) {
-    size_t hold = 0;
-    while (hold < 4 && len > hold) {
-        unsigned char c = (unsigned char)s[len - 1 - hold];
-        if (c < 0x80) break;
-        if ((c & 0xC0) == 0xC0) { hold++; break; }
-        hold++;
-    }
-    return len - hold;
 }

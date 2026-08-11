@@ -16,9 +16,9 @@ endif
 CFLAGS  += $(ARCH_NATIVE) -ffast-math -fomit-frame-pointer -pthread
 LDFLAGS ?= -lm -pthread
 
-ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/kvq.c src/intern.c src/align.c src/platform_id.c
-AGENT  = src/json.c src/toolparse.c src/grammar.c src/tools.c src/thermal.c src/selfctx.c src/agent.c
-HDR    = src/qma.h src/kvq.h src/align.h src/json.h src/toolparse.h src/grammar.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h
+ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/intern.c src/align.c src/platform_id.c
+AGENT  = src/json.c src/toolparse.c src/tools.c src/thermal.c src/selfctx.c src/agent.c
+HDR    = src/qma.h src/align.h src/json.h src/toolparse.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h
 
 all: qma
 

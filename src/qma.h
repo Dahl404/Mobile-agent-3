@@ -241,6 +241,7 @@ int      hcm_save(const char *path);
 int      hcm_load(const char *path, int n_ctx);
 
 void     qma_pool_set_max(int n);
+void     qma_pool_stop(void);
 /* whole model is resident in RAM: prefetch is a no-op */
 void     qma_prefetch_init(qma_t *m);
 void     qma_prefetch_layer(int il, int dist, qma_t *m);
@@ -256,10 +257,6 @@ void     sampler_init(sampler_t *s, uint64_t seed, float temp, int top_k, float 
 int      sampler_candidates(int n_vocab, const float *logits, sampler_t *s,
                             int *ids, float *lgs, int max_k);
 int      sampler_pick(sampler_t *s, const int *ids, float *lgs, int n, float top_p);
-
-int      qma_chat_apply(qma_t *m, char *buf, size_t buflen,
-                           const char *system, const char *const *user,
-                           const char *const *assistant, int n_turns, int add_gen_prompt);
 
 void     qma_log(const char *fmt, ...);
 uint64_t qma_hash64(const void *data, size_t len);
