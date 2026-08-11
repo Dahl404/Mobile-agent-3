@@ -490,6 +490,25 @@ static void cl_maybe_init(qma_t *m) {
     if (g_cl_state) return;
     g_cl_state = -1;
     if (getenv("MA3_NO_CL")) return;
+    /* memory guard: the lazy weight table grows toward ~1.1 GB during a
+       long prefill (plus the 1.5 GB model + system). Refuse to start the
+       GPU when free memory is tight — this device has crashed twice. */
+    long avail_mb = -1;
+    FILE *mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char line[128];
+        while (fgets(line, sizeof(line), mf)) {
+            if (strncmp(line, "MemAvailable:", 13) == 0) {
+                avail_mb = atol(line + 13) / 1024;
+                break;
+            }
+        }
+        fclose(mf);
+    }
+    if (avail_mb > 0 && avail_mb < 3200) {
+        fprintf(stderr, "qma: OpenCL disabled — only %ld MB free (need >3200)\n", avail_mb);
+        return;
+    }
     if (cl_init(&g_cl, m) == 0) g_cl_state = 1;
 }
 

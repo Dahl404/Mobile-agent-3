@@ -269,39 +269,15 @@ int cl_init(cl_engine_t *e, qma_t *m) {
     e->k_lmhead = clCreateKernel(e->prog, "lmhead", &rc);
     if (!e->k_prep || !e->k_gemm || !e->k_lmhead) return -1;
 
-    /* pre-dequant all Q4_0 weight tensors + the Q6_K embedding.
-       MA3_CL_MIN=1 limits to the first tensor (test footprint). */
+    /* NO weight pre-processing at init: Q4_0 tensors are registered
+       lazily on first use (cl_matmul_q4), and the Q6_K lm head embedding
+       is dequantized only when cl_lm_head is first called. This keeps the
+       init footprint tiny (~50 MB of scratch) instead of ~1.6 GB, which
+       crashed this device twice. */
     const model_config_t *c = &m->cfg;
-    int min_mode = getenv("MA3_CL_MIN") != NULL;
-    int wcount = 0;
-    for (int il = 0; il < (int)c->n_layer; il++) {
-        wtab_add(e, m->layers[il].ffn_gate, (int)c->n_embd, (int)c->n_ff);
-        wcount++;
-        if (min_mode) break;
-        wtab_add(e, m->layers[il].ffn_up,   (int)c->n_embd, (int)c->n_ff);
-        wtab_add(e, m->layers[il].ffn_down, (int)c->n_ff,   (int)c->n_embd);
-        if (c->head_count_kv[il] > 0) {
-            int n_kv = (int)c->head_count_kv[il];
-            wtab_add(e, m->layers[il].wq, (int)c->n_embd, (int)c->n_embd);
-            wtab_add(e, m->layers[il].wk, (int)c->n_embd, n_kv * (int)c->n_embd_head);
-            wtab_add(e, m->layers[il].wv, (int)c->n_embd, n_kv * (int)c->n_embd_head);
-            wtab_add(e, m->layers[il].wo, (int)c->n_embd, (int)c->n_embd);
-        } else {
-            wtab_add(e, m->layers[il].conv_in_proj, (int)c->n_embd, 3 * (int)c->n_embd);
-            wtab_add(e, m->layers[il].conv_out_proj, (int)c->n_embd, (int)c->n_embd);
-        }
-        if (wcount >= 8 && min_mode) break;
-    }
-    /* embedding (Q6_K) for the lm head */
     e->emb_q6 = m->token_embd;
     e->n_vocab = m->n_vocab;
     e->n_embd = (int)c->n_embd;
-    if (!min_mode) {
-        e->emb_f16 = malloc((size_t)c->n_embd * m->n_vocab * 2);
-        dequant_q6_f16((const block_q6_k *)m->token_embd, e->emb_f16, (int)c->n_embd, m->n_vocab);
-        e->m_emb = clCreateBuffer(e->ctx, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR,
-                                  (size_t)c->n_embd * m->n_vocab * 2, e->emb_f16, NULL);
-    }
 
     /* scratch buffers: x fp32 [T*M], xt fp16 [M*Tpad], out fp32 [T*N].
        M/N max = max(n_embd, n_ff); T max = 512 (prefill chunks). */
@@ -313,7 +289,7 @@ int cl_init(cl_engine_t *e, qma_t *m) {
     e->m_xt = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->xt_cap, NULL, NULL);
     e->m_out = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->out_cap, NULL, NULL);
 
-    fprintf(stderr, "qma: OpenCL GPU ready (Adreno) — %d weight tensors in noshuffle q4\n", e->n_wtab);
+    fprintf(stderr, "qma: OpenCL GPU ready (Adreno) — weights registered lazily\n");
     e->ok = 1;
     return 0;
 }
@@ -354,7 +330,13 @@ int cl_matmul_q4(cl_engine_t *e, const uint8_t *w, int M, int N, int T,
                  const float *x, float *y) {
     if (!e->ok) return -1;
     cl_weight_t *cw = wtab_find(e, w);
-    if (!cw || cw->M != M || cw->N != N) return -1;
+    if (!cw) {
+        /* lazy registration: prep this Q4_0 tensor on first use */
+        if (M % 32 != 0 || wtab_add(e, (uint8_t *)w, M, N) != 0) return -1;
+        cw = wtab_find(e, w);
+        if (!cw) return -1;
+    }
+    if (cw->M != M || cw->N != N) return -1;
     if ((size_t)T * M * 4 > e->x_cap || (size_t)T * N * 4 > e->out_cap) return -1;
     int Tpad = (T + 7) & ~7;
     if ((size_t)M * Tpad * 2 > e->xt_cap) return -1;
@@ -390,7 +372,7 @@ int cl_matmul_q4(cl_engine_t *e, const uint8_t *w, int M, int N, int T,
 }
 
 int cl_lm_head(cl_engine_t *e, const float *x, float *logits) {
-    if (!e->ok) return -1;
+    if (!e->ok || !e->m_emb) return -1;   /* lm head embedding not loaded */
     const int K = e->n_embd;
     if ((size_t)K * 2 > e->xt_cap) return -1;
     unsigned short local_f16[2048];
