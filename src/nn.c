@@ -352,6 +352,9 @@ static void mm_worker_col(void *arg, int i0, int i1) {
 static void matmul(float *out, const uint8_t *w, int M, int N, int T,
                    block_q8_0 *xq, const float *x) {
     /* quantize input rows (threaded over T) */
+static void matmul(float *out, const uint8_t *w, int M, int N, int T,
+                   block_q8_0 *xq, const float *x) {
+    /* quantize input rows (threaded over T) */
 /* T > 1 prefill: parallel over output COLUMNS so the weights are read
    ONCE per matmul (row-parallel re-reads them once per thread — 8x
    bandwidth waste on long prefills). */
