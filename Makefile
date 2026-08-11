@@ -41,11 +41,16 @@ tests/test_grammar: tests/test_grammar.c src/grammar.c src/grammar.h src/qma.h
 tests/test_intern: tests/test_intern.c src/intern.c src/intern.h src/selfctx.c src/selfctx.h
 	$(CC) $(CFLAGS) -I src -o $@ tests/test_intern.c src/selfctx.c $(LDFLAGS)
 
-test: tests/test_grammar tests/test_intern
+# loader probe: parse + bind the lfm2 GGUF without the agent
+probe: tests/probe_load.c src/gguf.c src/selfctx.c src/intern.c src/selfctx.h src/intern.h src/qma.h
+	$(CC) $(CFLAGS) -I src -o $@ tests/probe_load.c src/gguf.c src/selfctx.c src/intern.c $(LDFLAGS)
+
+test: tests/test_grammar tests/test_intern probe
 	./tests/test_grammar
 	./tests/test_intern
+	./probe ~/projects/models/lfm2.5-2.6b-q4_0.gguf
 
 clean:
-	rm -f qma tests/test_grammar tests/test_intern .platform-id
+	rm -f qma probe tests/test_grammar tests/test_intern .platform-id
 
 .PHONY: all test clean

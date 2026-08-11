@@ -29,13 +29,14 @@
 #define QK4_0 32
 typedef struct { uint16_t d; uint8_t qs[QK4_0/2]; } block_q4_0;
 
-/* Q6_K: 256 weights per block: 4 fp16 scales, 128 B low nibbles, 64 B high */
+/* Q6_K: 256 weights per block: ql[128] low nibbles, qh[64] high bits,
+ * scales[16] int8 (16 groups of 16), one fp16 super-scale. 210 bytes. */
 #define QK6_K 256
 typedef struct {
-    uint8_t  ql[QK6_K/2];   /* low 4 bits: 2 weights per byte */
-    uint8_t  qh[QK6_K/4];   /* high 2 bits: 4 weights per byte */
-    int8_t   scales[QK6_K/64]; /* 4 scales, fp16-encoded */
-    uint16_t d;
+    uint8_t  ql[QK6_K/2];      /* lower 4 bits of each weight */
+    uint8_t  qh[QK6_K/4];      /* upper 2 bits */
+    int8_t   scales[QK6_K/16]; /* per-16 scale (int8), 16 entries */
+    uint16_t d;                /* fp16 super-block scale */
 } block_q6_k;
 
 /* Q8_0: fp16 scale + 32 int8 (activation quant) */

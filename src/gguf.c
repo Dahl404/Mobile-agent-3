@@ -1,10 +1,14 @@
 /*
- * gguf.c - GGUF v3 loader for Bonsai-27B-Q1_0.gguf
+ * gguf.c — GGUF v3 loader for LFM2.5-2.6B (arch "lfm2").
  *
  * Parses the header (metadata + tensor infos), mmaps the file, resolves
- * every weight the qwen35 model needs, and builds the BPE tokenizer tables.
+ * every weight the lfm2 model needs (Q4_0 lines, Q6_K embedding, F32
+ * norms), and builds the BPE tokenizer tables. The metadata reader is
+ * architecture-generic (discovers <arch>.<key> by prefix) but the tensor
+ * binding and the arch gate are lfm2-only — ma3 is single-model.
+ *
  * Tensor data offsets in GGUF v3 are relative to the start of the tensor
- * data section (which begins right after the last tensor info).
+ * data section (right after the last tensor info).
  */
 #include "qma.h"
 #include "selfctx.h"
@@ -12,6 +16,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
 
 void qma_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -81,7 +88,6 @@ static void rd_skip_val(reader_t *r, uint32_t t) {
     }
 }
 
-/* read a single value; only used for the few keys we consume */
 static int rd_uint_val(reader_t *r, uint32_t t, uint64_t *out) {
     switch (t) {
         case GVAL_UINT8:  if (r->err || r->p + 1 > r->end) { r->err = 1; return 0; } *out = (uint64_t)r->p[0]; r->p += 1; return 1;
@@ -102,8 +108,17 @@ static void tok_hash_insert(qma_t *m, const char *str, size_t len, uint32_t id) 
     m->tok_ids[i] = id;
 }
 
+/* quant block sizes: (block bytes, elements per block) per GGML_TYPE */
+static void quant_block_size(uint32_t type, size_t *bs, size_t *blk) {
+    switch (type) {
+        case GGML_TYPE_F32:  *bs = 4;   *blk = 1;   break;
+        case GGML_TYPE_Q4_0: *bs = sizeof(block_q4_0); *blk = QK4_0; break;
+        case GGML_TYPE_Q6_K: *bs = sizeof(block_q6_k); *blk = QK6_K; break;
+        default:             *bs = 0;   *blk = 0;   break;
+    }
+}
+
 /* ---------------- load ---------------- */
-/* shared GGUF parse over an already-mapped region [base, base+model_size). */
 static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
                          uint64_t base, uint64_t model_size,
                          char *err, size_t errlen) {
@@ -111,30 +126,41 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
     m->map_size = map_size;
     m->g_base = base;
     m->g_size = model_size;
-    /* huge pages: best-effort THP for the weight region (no-op if unsupported) */
 #if defined(MADV_HUGEPAGE)
     madvise(m->map, m->map_size, MADV_HUGEPAGE);
 #endif
-    /* NOTE: MADV_WILLNEED is a no-op on this device (FBE) — the dense
-       streaming prefetch (readahead, see nn.c) pulls the weight pages. */
 
     reader_t r = { m->map + base, m->map + base + model_size, 0 };
 
-    /* magic + version */
     if (memcmp(r.p, "GGUF", 4) != 0) { snprintf(err, errlen, "not a GGUF file"); return -1; }
     r.p += 4;
-    rd_u32(&r);   /* version (unused) */
+    rd_u32(&r);   /* version */
     uint64_t n_tensors = rd_u64(&r), n_kv = rd_u64(&r);
 
-    /* ------- metadata ------- */
-    uint32_t block_count = 0, embd = 0, head = 0, head_kv = 0;
-    uint32_t n_rot = 0, rope_s0 = 0, rope_s1 = 0, rope_s2 = 0;
-    float freq_base = 0, rms_eps = 0;
+    /* ------- metadata: pass 1 — discover architecture ------- */
+    const uint8_t *kv_start = r.p;
+    char arch[32] = "lfm2";
+    for (uint64_t i = 0; i < n_kv && !r.err; i++) {
+        size_t klen; const uint8_t *key = rd_str(&r, &klen);
+        uint32_t t = rd_u32(&r);
+        if (r.err) break;
+        char kbuf[128]; size_t kl = klen < sizeof(kbuf)-1 ? klen : sizeof(kbuf)-1;
+        memcpy(kbuf, key, kl); kbuf[kl] = 0;
+        if (strcmp(kbuf, "general.architecture") == 0 && t == GVAL_STRING) {
+            size_t alen; const uint8_t *av = rd_str(&r, &alen);
+            if (alen > 0 && alen < sizeof(arch)) { memcpy(arch, av, alen); arch[alen] = 0; }
+        } else rd_skip_val(&r, t);
+    }
+    if (r.err) { snprintf(err, errlen, "corrupt metadata"); return -1; }
+    r.p = kv_start;
+    snprintf(m->cfg.arch, sizeof(m->cfg.arch), "%s", arch);
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "%s.", arch);
+    model_config_t *cfg = &m->cfg;
+
     float s_temp = 1.0f, s_top_p = 0.95f; int s_top_k = 20;
-    uint32_t n_vocab = 0, bos_id = 0, eos_id = 0;
-    int add_bos = -1;
+    uint32_t n_vocab = 0, bos_id = 0, eos_id = 0, pad_id = UINT32_MAX;
     size_t alignment = 32; /* GGUF_DEFAULT_ALIGNMENT */
-    const uint8_t *chat_tmpl = NULL; size_t chat_tmpl_len = 0;
 
     for (uint64_t i = 0; i < n_kv && !r.err; i++) {
         size_t klen; const uint8_t *key = rd_str(&r, &klen);
@@ -143,35 +169,45 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         char kbuf[128]; size_t kl = klen < sizeof(kbuf)-1 ? klen : sizeof(kbuf)-1;
         memcpy(kbuf, key, kl); kbuf[kl] = 0;
 
-        if (strcmp(kbuf, "qwen35.block_count") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) block_count = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.embedding_length") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) embd = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.attention.head_count") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) head = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.attention.head_count_kv") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) head_kv = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.rope.dimension_count") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) n_rot = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.rope.freq_base") == 0) { if (t == GVAL_FLOAT32) { memcpy(&freq_base, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.attention.layer_norm_rms_epsilon") == 0) { if (t == GVAL_FLOAT32) { memcpy(&rms_eps, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "qwen35.rope.dimension_sections") == 0) {
+        const char *prop = NULL;
+        if (strncmp(kbuf, prefix, strlen(prefix)) == 0) prop = kbuf + strlen(prefix);
+
+        if (prop && !strcmp(prop, "block_count")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_layer = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "embedding_length")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_embd = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "feed_forward_length")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_ff = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "context_length")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_ctx = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "attention.head_count")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_head = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "attention.head_count_kv")) {
+            /* lfm2: per-layer ARRAY (0 = short-conv, 8 = GQA). Standard
+               models: scalar (same for all layers) — accept both. */
             if (t == GVAL_ARRAY) {
                 uint32_t at = rd_u32(&r); uint64_t n = rd_u64(&r);
-                uint32_t vals[4] = {0,0,0,0};
-                for (uint64_t j = 0; j < n && j < 4 && !r.err; j++) { uint64_t v; if (rd_uint_val(&r, at, &v)) vals[j] = (uint32_t)v; }
-                rope_s0 = vals[0]; rope_s1 = vals[1]; rope_s2 = vals[2];
+                for (uint64_t j = 0; j < n && j < N_LAYER && !r.err; j++) {
+                    uint64_t v; if (rd_uint_val(&r, at, &v)) cfg->head_count_kv[j] = (uint32_t)v;
+                }
+                for (uint64_t j = n; j < N_LAYER && !r.err; j++) cfg->head_count_kv[j] = 0;
+            } else if (t == GVAL_UINT32 || t == GVAL_UINT64) {
+                uint64_t v; if (rd_uint_val(&r, t, &v))
+                    for (int j = 0; j < N_LAYER; j++) cfg->head_count_kv[j] = (uint32_t)v;
+                else rd_skip_val(&r, t);
             } else rd_skip_val(&r, t);
         }
+        else if (prop && !strcmp(prop, "attention.layer_norm_rms_epsilon")) { if (t == GVAL_FLOAT32) { memcpy(&cfg->rms_eps, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "rope.dimension_count")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->n_rot = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "rope.freq_base")) { if (t == GVAL_FLOAT32) { memcpy(&cfg->freq_base, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
+        else if (prop && !strcmp(prop, "shortconv.l_cache")) { uint64_t v; if (rd_uint_val(&r, t, &v)) cfg->shortconv_l_cache = (uint32_t)v; else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "general.alignment") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) alignment = (size_t)v; else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "general.sampling.temp") == 0) { if (t == GVAL_FLOAT32) { memcpy(&s_temp, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "general.sampling.top_p") == 0) { if (t == GVAL_FLOAT32) { memcpy(&s_top_p, r.p, 4); r.p += 4; } else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "general.sampling.top_k") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) s_top_k = (int)v; else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "tokenizer.ggml.tokens") == 0) {
             if (t == GVAL_ARRAY) {
-                rd_u32(&r); /* array elem type (unused) */ uint64_t n = rd_u64(&r);
+                rd_u32(&r); uint64_t n = rd_u64(&r);
                 n_vocab = (uint32_t)n;
                 if (n_vocab > N_VOCAB) { snprintf(err, errlen, "vocab too big: %u", n_vocab); return -1; }
                 for (uint64_t j = 0; j < n && !r.err; j++) {
                     size_t l; const uint8_t *s = rd_str(&r, &l);
                     if (!r.err) {
-                        /* no length cap: the fork reads token strings of any
-                           length (max_token_len is unbounded) */
                         m->tok_text[j] = malloc(l + 1);
                         memcpy(m->tok_text[j], s, l); m->tok_text[j][l] = 0;
                     }
@@ -184,7 +220,6 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
                 for (uint64_t j = 0; j < n && !r.err; j++) {
                     uint64_t v; if (rd_uint_val(&r, at, &v)) {
                         if (j < N_VOCAB) {
-                            /* GGUF token type -> llama token attr: 1<<(t-1) */
                             uint32_t g = (uint32_t)v;
                             m->tok_type[j] = (uint8_t)(g == 0 ? 0 : (1u << (g - 1)));
                         }
@@ -192,37 +227,44 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
                 }
             } else rd_skip_val(&r, t);
         }
-        else if (strcmp(kbuf, "tokenizer.ggml.merges") == 0) {
-            /* consumed later: we stash the offsets */
-            /* (re-parse from raw bytes below instead) */
-            rd_skip_val(&r, t);
-        }
-        else if (strcmp(kbuf, "tokenizer.ggml.add_bos_token") == 0) {
-            if (t == GVAL_BOOL) { add_bos = r.p[0] ? 1 : 0; r.p += 1; } else rd_skip_val(&r, t);
-        }
+        else if (strcmp(kbuf, "tokenizer.ggml.merges") == 0) { rd_skip_val(&r, t); } /* re-walk later */
         else if (strcmp(kbuf, "tokenizer.ggml.bos_token_id") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) bos_id = (uint32_t)v; else rd_skip_val(&r, t); }
         else if (strcmp(kbuf, "tokenizer.ggml.eos_token_id") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) eos_id = (uint32_t)v; else rd_skip_val(&r, t); }
-        else if (strcmp(kbuf, "tokenizer.chat_template") == 0) {
-            if (t == GVAL_STRING) { chat_tmpl = rd_str(&r, &chat_tmpl_len); }
-            else rd_skip_val(&r, t);
-        }
+        else if (strcmp(kbuf, "tokenizer.ggml.padding_token_id") == 0) { uint64_t v; if (rd_uint_val(&r, t, &v)) pad_id = (uint32_t)v; else rd_skip_val(&r, t); }
+        else if (strcmp(kbuf, "tokenizer.chat_template") == 0) { if (t == GVAL_STRING) { size_t l; rd_str(&r, &l); } else rd_skip_val(&r, t); }
         else rd_skip_val(&r, t);
     }
     if (r.err) { snprintf(err, errlen, "corrupt metadata"); return -1; }
 
-    if (block_count != N_LAYER || embd != N_EMBD || head != N_HEAD || head_kv != N_HEAD_KV ||
-        n_rot != N_ROT || rope_s0 != ROPE_SECT0 || rope_s1 != ROPE_SECT1 || rope_s2 != ROPE_SECT2) {
-        snprintf(err, errlen, "model hyperparameters mismatch: this engine targets "
-                 "qwen35 %d layers, embd %d, heads %d/%d, n_rot %d, sections %d/%d/%d "
-                 "(file has %u/%u/%u/%u/%u/%u/%u/%u)",
-                 N_LAYER, N_EMBD, N_HEAD, N_HEAD_KV, N_ROT, ROPE_SECT0, ROPE_SECT1, ROPE_SECT2,
-                 block_count, embd, head, head_kv, n_rot, rope_s0, rope_s1, rope_s2);
+    /* derived config */
+    cfg->n_vocab = n_vocab;
+    cfg->n_embd_head = cfg->n_head ? cfg->n_embd / cfg->n_head : 0;
+    if (cfg->n_rot == 0) cfg->n_rot = cfg->n_embd_head;
+    if (cfg->freq_base == 0.0f) cfg->freq_base = 10000.0f;
+    if (cfg->rms_eps == 0.0f) cfg->rms_eps = 1e-5f;
+    if (cfg->n_ctx == 0 || cfg->n_ctx > N_CTX_MAX) cfg->n_ctx = N_CTX_MAX;
+    cfg->tied = 1;   /* lfm2: no output tensor, logits = x · token_embd */
+    cfg->n_attn = cfg->n_conv = 0;
+    for (int i = 0; i < (int)cfg->n_layer && i < N_LAYER; i++) {
+        if (cfg->head_count_kv[i] > 0) cfg->n_attn++; else cfg->n_conv++;
+    }
+
+    /* arch gate: ma3 is single-model (lfm2) */
+    if (strcmp(cfg->arch, "lfm2") != 0) {
+        snprintf(err, errlen, "unsupported architecture '%s' — ma3 targets lfm2 (LFM2.5-2.6B)",
+                 cfg->arch);
         return -1;
     }
-    (void)freq_base; (void)rms_eps; (void)bos_id; (void)eos_id; (void)add_bos;
-    (void)chat_tmpl; (void)chat_tmpl_len;
+    if (cfg->n_layer == 0 || cfg->n_embd == 0 || cfg->n_head == 0 || n_vocab == 0 ||
+        cfg->n_attn == 0 || cfg->shortconv_l_cache == 0) {
+        snprintf(err, errlen, "lfm2 metadata incomplete (layers %u embd %u heads %u vocab %u)",
+                 cfg->n_layer, cfg->n_embd, cfg->n_head, n_vocab);
+        return -1;
+    }
+
     m->s_temp = s_temp; m->s_top_p = s_top_p; m->s_top_k = s_top_k;
     m->n_vocab = (int)n_vocab;
+    m->id_bos = bos_id; m->id_eos = eos_id;
 
     /* ------- tensor infos ------- */
     m->n_tensors = (uint32_t)n_tensors;
@@ -235,7 +277,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         uint32_t nd = rd_u32(&r);
         int64_t dims[2] = {1, 1};
         for (uint32_t d = 0; d < nd && d < 2 && !r.err; d++) dims[d] = (int64_t)rd_u64(&r);
-        for (uint32_t d = 2; d < nd && !r.err; d++) rd_u64(&r); /* ignore extra dims */
+        for (uint32_t d = 2; d < nd && !r.err; d++) rd_u64(&r);
         t->type = rd_u32(&r);
         t->off  = (size_t)rd_u64(&r);
         t->ne[0] = dims[0]; t->ne[1] = dims[1];
@@ -243,8 +285,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
     }
     if (r.err) { snprintf(err, errlen, "corrupt tensor info"); return -1; }
 
-    /* data section starts at an ALIGNED position after the tensor infos
-       (ref: gguf_init_from_file: gr.seek(GGML_PAD(gr.tell(), alignment))) */
+    /* data section starts aligned after tensor infos */
     {
         uintptr_t p = (uintptr_t)r.p;
         size_t pad = (size_t)((alignment - (p % alignment)) % alignment);
@@ -252,19 +293,20 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
     }
     m->data = (uint8_t *)r.p;
 
-    /* compute tensor sizes + check offsets in range */
+    /* sizes + range check */
     for (uint32_t i = 0; i < m->n_tensors; i++) {
         tensor_t *t = &m->tensors[i];
-        size_t bs = (t->type == GGML_TYPE_F32) ? 4 : sizeof(block_q1_0);
-        size_t blk = (t->type == GGML_TYPE_F32) ? 1 : QK1_0;
-        if (t->ne[0] % blk != 0) { snprintf(err, errlen, "tensor %s: ne0 not block multiple", t->name); return -1; }
-        t->nbytes = (size_t)((t->ne[0] / blk) * t->ne[1]) * bs;
+        size_t bs, blk;
+        quant_block_size(t->type, &bs, &blk);
+        if (bs == 0) { snprintf(err, errlen, "tensor %s: unsupported quant type %u", t->name, t->type); return -1; }
+        if (t->ne[0] % (int64_t)blk != 0) { snprintf(err, errlen, "tensor %s: ne0 not block multiple", t->name); return -1; }
+        t->nbytes = (size_t)((t->ne[0] / (int64_t)blk) * t->ne[1]) * bs;
         if (t->off + t->nbytes > (size_t)(m->map + m->map_size - m->data)) {
             snprintf(err, errlen, "tensor %s out of file range", t->name); return -1;
         }
     }
 
-    /* ------- resolve weights by name ------- */
+    /* ------- resolve weights by name (lfm2 binding) ------- */
     #define FIND(dst, nm) do { \
         dst = NULL; \
         for (uint32_t i = 0; i < m->n_tensors; i++) \
@@ -273,17 +315,16 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
     } while (0)
 
     FIND(m->token_embd, "token_embd.weight");
-    FIND(m->output_norm, "output_norm.weight");
-    FIND(m->output, "output.weight");
+    FIND(m->token_embd_norm, "token_embd_norm.weight");
 
     char nm[96];
-    for (int il = 0; il < N_LAYER; il++) {
-        int at = IS_ATTN(il);
-        snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", il);      FIND(m->layers[il].attn_norm, nm);
-        snprintf(nm, sizeof(nm), "blk.%d.post_attention_norm.weight", il); FIND(m->layers[il].attn_post_norm, nm);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", il);       FIND(m->layers[il].ffn_gate, nm);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", il);         FIND(m->layers[il].ffn_up, nm);
-        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", il);       FIND(m->layers[il].ffn_down, nm);
+    for (int il = 0; il < (int)cfg->n_layer; il++) {
+        int at = cfg->head_count_kv[il] > 0;
+        snprintf(nm, sizeof(nm), "blk.%d.attn_norm.weight", il); FIND(m->layers[il].attn_norm, nm);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_norm.weight", il);  FIND(m->layers[il].ffn_norm, nm);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate.weight", il);  FIND(m->layers[il].ffn_gate, nm);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", il);    FIND(m->layers[il].ffn_up, nm);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", il);  FIND(m->layers[il].ffn_down, nm);
         if (at) {
             snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", il);     FIND(m->layers[il].wq, nm);
             snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", il);     FIND(m->layers[il].wk, nm);
@@ -292,15 +333,9 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
             snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight", il); FIND(m->layers[il].q_norm, nm);
             snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight", il); FIND(m->layers[il].k_norm, nm);
         } else {
-            snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", il);   FIND(m->layers[il].wqkv, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight", il);  FIND(m->layers[il].attn_gate, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_conv1d.weight", il); FIND(m->layers[il].ssm_conv1d, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_dt.bias", il);       FIND(m->layers[il].ssm_dt, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_a", il);             FIND(m->layers[il].ssm_a, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_beta.weight", il);   FIND(m->layers[il].ssm_beta, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_alpha.weight", il);  FIND(m->layers[il].ssm_alpha, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_norm.weight", il);   FIND(m->layers[il].ssm_norm, nm);
-            snprintf(nm, sizeof(nm), "blk.%d.ssm_out.weight", il);    FIND(m->layers[il].ssm_out, nm);
+            snprintf(nm, sizeof(nm), "blk.%d.shortconv.in_proj.weight", il); FIND(m->layers[il].conv_in_proj, nm);
+            snprintf(nm, sizeof(nm), "blk.%d.shortconv.conv.weight", il);     FIND(m->layers[il].conv, nm);
+            snprintf(nm, sizeof(nm), "blk.%d.shortconv.out_proj.weight", il); FIND(m->layers[il].conv_out_proj, nm);
         }
     }
     #undef FIND
@@ -315,8 +350,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         if (m->tok_text[i]) tok_hash_insert(m, m->tok_text[i], strlen(m->tok_text[i]), i);
     }
 
-    /* byte -> token id: the byte tokens are the byte-encoded single chars.
-       build the byte->unicode map (GPT2 cs order) and look up each in the hash. */
+    /* byte -> token id (gpt2 byte<->unicode map) */
     {
         uint32_t bmap[256];
         for (int b = 0; b < 256; b++) {
@@ -326,7 +360,6 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         uint32_t n = 0;
         for (int b = 0; b < 256; b++) if (!bmap[b]) bmap[b] = 256 + n++;
         for (int b = 0; b < 256; b++) m->byte_to_id[b] = UINT32_MAX;
-        /* insert into a temp hash then resolve; simpler: build strings and look up */
         for (int b = 0; b < 256; b++) {
             char utf8[8];
             uint32_t c = bmap[b];
@@ -344,7 +377,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         }
     }
 
-    /* special tokens: CONTROL(4) | USER_DEFINED(8), sorted by length desc */
+    /* special tokens: CONTROL(4) | USER_DEFINED(8) flag bits, len desc */
     for (int i = 0; i < m->n_vocab; i++) {
         if (m->tok_type[i] & (4 | 8)) m->special_ids[m->n_special++] = (uint32_t)i;
     }
@@ -355,19 +388,28 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
             }
     for (int i = 0; i < m->n_special; i++) m->tok_is_special[m->special_ids[i]] = 1;
 
-    m->id_im_start = UINT32_MAX; m->id_im_end = UINT32_MAX;
+    /* chat template ids */
+    m->id_im_start = m->id_im_end = m->id_think_start = m->id_think_end = UINT32_MAX;
+    m->id_tool_start = m->id_tool_end = UINT32_MAX;
     for (int i = 0; i < m->n_vocab; i++) {
-        if (m->tok_text[i] && strcmp(m->tok_text[i], "<|im_start|>") == 0) m->id_im_start = (uint32_t)i;
-        if (m->tok_text[i] && strcmp(m->tok_text[i], "<|im_end|>") == 0) m->id_im_end = (uint32_t)i;
+        if (!m->tok_text[i]) continue;
+        if (strcmp(m->tok_text[i], "<|im_start|>") == 0)       m->id_im_start = (uint32_t)i;
+        else if (strcmp(m->tok_text[i], "<|im_end|>") == 0)    m->id_im_end = (uint32_t)i;
+        else if (strcmp(m->tok_text[i], "<think>") == 0)       m->id_think_start = (uint32_t)i;
+        else if (strcmp(m->tok_text[i], "</think>") == 0)      m->id_think_end = (uint32_t)i;
+        else if (strcmp(m->tok_text[i], "<|tool_call_start|>") == 0) m->id_tool_start = (uint32_t)i;
+        else if (strcmp(m->tok_text[i], "<|tool_call_end|>") == 0)   m->id_tool_end = (uint32_t)i;
+    }
+    if (m->id_eos == UINT32_MAX || eos_id == 0) {
+        /* eos = <|im_end|> for lfm2 (124900) */
+        m->id_eos = m->id_im_end;
     }
 
-    /* ------- merges ------- */
-    /* re-walk metadata to read the merges array (we skipped it before) */
+    /* ------- merges (the model's own table — matches HF tokenizer) ------- */
     {
         reader_t r2 = { m->map + m->g_base, m->map + m->g_base + m->g_size, 0 };
         r2.p += 4 + 4 + 8 + 8;
-        /* skip kv pairs until merges */
-        const uint8_t *merges = NULL; size_t merges_len = 0;
+        const uint8_t *merges = NULL; size_t merges_len = 0; uint64_t n_merges = 0;
         for (uint64_t i = 0; i < n_kv && !r2.err; i++) {
             size_t klen; const uint8_t *key = rd_str(&r2, &klen);
             uint32_t t = rd_u32(&r2);
@@ -375,15 +417,12 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
             memcpy(kbuf, key, kl); kbuf[kl] = 0;
             if (strcmp(kbuf, "tokenizer.ggml.merges") == 0) {
                 if (t == GVAL_ARRAY) {
-                    uint32_t at = rd_u32(&r2);
-                    uint64_t n = rd_u64(&r2);
-                    merges = r2.p; /* array elements: strings */
-                    merges_len = 0;
-                    /* measure */
+                    rd_u32(&r2);
+                    n_merges = rd_u64(&r2);
+                    merges = r2.p;
                     reader_t r3 = r2;
-                    for (uint64_t j = 0; j < n && !r3.err; j++) { size_t l; rd_str(&r3, &l); }
+                    for (uint64_t j = 0; j < n_merges && !r3.err; j++) { size_t l; rd_str(&r3, &l); }
                     merges_len = (size_t)(r3.p - r2.p);
-                    (void)at;
                 }
                 break;
             }
@@ -392,7 +431,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         if (!merges) { snprintf(err, errlen, "missing tokenizer.ggml.merges"); return -1; }
 
         m->mg_cap = 1;
-        while (m->mg_cap < 2 * 247587) m->mg_cap <<= 1; /* n_merges known to be 247587 */
+        while (m->mg_cap < 2 * (uint32_t)n_merges) m->mg_cap <<= 1;
         m->mg_keys = malloc(sizeof(uint64_t) * m->mg_cap);
         m->mg_rank = malloc(sizeof(uint32_t) * m->mg_cap);
         for (uint32_t i = 0; i < m->mg_cap; i++) m->mg_rank[i] = UINT32_MAX;
@@ -402,14 +441,12 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         while (!rm.err && rm.p + 2 <= rm.end) {
             size_t l; const uint8_t *s = rd_str(&rm, &l);
             if (rm.err) break;
-            /* split on first space from position 1 (ref: word.find(' ', 1)) */
             const uint8_t *sp = NULL;
             for (size_t i = 1; i < l; i++) if (s[i] == ' ') { sp = s + i; break; }
             if (!sp) { rm.err = 1; break; }
             size_t l1 = (size_t)(sp - s);
             size_t l2 = l - l1 - 1;
             const uint8_t *s1 = s, *s2 = sp + 1;
-            /* find token ids of both strings */
             uint32_t id1 = UINT32_MAX, id2 = UINT32_MAX;
             {
                 uint64_t h1 = qma_hash64(s1, l1);
@@ -432,7 +469,6 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
                         rank, (int)l1, s1, id1, (int)l2, s2, id2);
                 rm.err = 1; break;
             }
-            /* key = hash of (id1, id2) */
             uint8_t pair[8]; memcpy(pair, &id1, 4); memcpy(pair + 4, &id2, 4);
             uint64_t h = qma_hash64(pair, 8);
             uint32_t i = (uint32_t)(h & (m->mg_cap - 1));
@@ -444,6 +480,7 @@ static int load_from_map(qma_t *m, uint8_t *map, size_t map_size,
         if (rm.err) { snprintf(err, errlen, "corrupt merges list"); return -1; }
     }
 
+    (void)pad_id;
     return 0;
 }
 
@@ -460,7 +497,6 @@ void qma_free(qma_t *m) {
     free(m->mg_rank);
     memset(m, 0, sizeof(*m));
 }
-
 
 /* Load a GGUF from an external file. base=0 for a standalone model file. */
 int qma_load(qma_t *m, const char *path, uint64_t base, char *err, size_t errlen) {
