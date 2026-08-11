@@ -197,6 +197,56 @@ void dot_q4_0_q8_0(int n, const block_q4_0 *x, const block_q8_0 *y, float *s) {
 #endif
 }
 
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+/* i8mm (vmmlaq) 2x2 dot: computes [x0.y0, x0.y1, x1.y0, x1.y1] in one
+ * pass per block-pair (ggml's nrc==2 packing). Callers pair columns
+ * and/or rows; pass the same operand twice to duplicate it. */
+void dot4_q4_0_q8_0_8mm(const block_q4_0 *x0, const block_q4_0 *x1,
+                               const block_q8_0 *y0, const block_q8_0 *y1,
+                               int nb, float s[4]) {
+    const uint8x16_t m4b = vdupq_n_u8(0x0F);
+    const int8x16_t  s8b = vdupq_n_s8(0x8);
+    float32x4_t sumv0 = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const float d0 = half_to_float(x0[i].d);
+        const float d1 = half_to_float(x1[i].d);
+        const float dy0 = half_to_float(y0[i].d);
+        const float dy1 = half_to_float(y1[i].d);
+        float32_t _scale[4] = { d0*dy0, d0*dy1, d1*dy0, d1*dy1 };
+        const float32x4_t scale = vld1q_f32(_scale);
+        const uint8x16_t v00 = vld1q_u8(x0[i].qs);
+        const uint8x16_t v01 = vld1q_u8(x1[i].qs);
+        const int8x16_t x0_l = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v00, m4b)), s8b);
+        const int8x16_t x0_h = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v00, 4)), s8b);
+        const int8x16_t x1_l = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v01, m4b)), s8b);
+        const int8x16_t x1_h = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(v01, 4)), s8b);
+        const int8x16_t y0_l = vld1q_s8(y0[i].qs);
+        const int8x16_t y0_h = vld1q_s8(y0[i].qs + 16);
+        const int8x16_t y1_l = vld1q_s8(y1[i].qs);
+        const int8x16_t y1_h = vld1q_s8(y1[i].qs + 16);
+        const int8x16_t l0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x0_l), vreinterpretq_s64_s8(x1_l)));
+        const int8x16_t l1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(x0_l), vreinterpretq_s64_s8(x1_l)));
+        const int8x16_t l2 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x0_h), vreinterpretq_s64_s8(x1_h)));
+        const int8x16_t l3 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(x0_h), vreinterpretq_s64_s8(x1_h)));
+        const int8x16_t r0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y0_l), vreinterpretq_s64_s8(y1_l)));
+        const int8x16_t r1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y0_l), vreinterpretq_s64_s8(y1_l)));
+        const int8x16_t r2 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y0_h), vreinterpretq_s64_s8(y1_h)));
+        const int8x16_t r3 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y0_h), vreinterpretq_s64_s8(y1_h)));
+        sumv0 = vmlaq_f32(sumv0, vcvtq_f32_s32(
+            vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), l0, r0), l1, r1), l2, r2), l3, r3)),
+            scale);
+    }
+    /* ggml final rearrange: s[0]=a, s[1]=c, s[2]=b, s[3]=d where
+       [a,b,c,d] = [x0.y0, x0.y1, x1.y0, x1.y1] */
+    float32x4_t sumv1 = vextq_f32(sumv0, sumv0, 2);
+    float32x4_t sumv2 = vzip1q_f32(sumv0, sumv1);
+    s[0] = vgetq_lane_f32(sumv2, 0);
+    s[1] = vgetq_lane_f32(sumv2, 1);
+    s[2] = vgetq_lane_f32(sumv2, 2);
+    s[3] = vgetq_lane_f32(sumv2, 3);
+}
+#endif
+
 /* ---------------- Q6_K x Q8_0 dot (16-weight sub-scales vs 32-lane q8_0) - */
 float dot_q6_k_q8_0_256(const block_q6_k *x, const block_q8_0 *y) {
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
@@ -340,12 +390,34 @@ static void mm_worker_col(void *arg, int i0, int i1) {
     const int nb = c->M / QK4_0;
     const block_q8_0 *xq = c->xq;
     float *orow = c->out;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    int n = i0;
+    if (getenv("MA3_NO_8MM")) {
+        for (; n < i1; n++) {
+            const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
+            dot_q4_0_q8_0(c->M, col, xq, &orow[n]);
+        }
+        return;
+    }
+    for (; n + 1 < i1; n += 2) {       /* i8mm: pair columns, same activation */
+        const block_q4_0 *col0 = (const block_q4_0 *)c->w + (size_t)n * nb;
+        float s[4];
+        dot4_q4_0_q8_0_8mm(col0, col0 + nb, xq, xq, nb, s);
+        orow[n] = s[0];
+        orow[n + 1] = s[1];
+    }
+    for (; n < i1; n++) {              /* odd leftover column */
+        const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
+        dot_q4_0_q8_0(c->M, col, xq, &orow[n]);
+    }
+#else
     for (int n = i0; n < i1; n++) {
         const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
         float s;
         dot_q4_0_q8_0(c->M, col, xq, &s);
         orow[n] = s;
     }
+#endif
 }
 
 
@@ -355,6 +427,48 @@ static void mm_worker_col(void *arg, int i0, int i1) {
 static void mm_worker_colT(void *arg, int i0, int i1) {
     mm_ctx *c = arg;
     const int nb = c->M / QK4_0;
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+    int n = i0;
+    if (getenv("MA3_NO_8MM")) {
+        for (; n < i1; n++) {
+            const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
+            for (int t = 0; t < c->T; t++) {
+                const block_q8_0 *xq = c->xq + (size_t)t * nb;
+                dot_q4_0_q8_0(c->M, col, xq, &c->out[(size_t)t * c->N + n]);
+            }
+        }
+        return;
+    }
+    for (; n + 1 < i1; n += 2) {       /* i8mm: pair columns AND rows — all 4 lanes */
+        const block_q4_0 *col0 = (const block_q4_0 *)c->w + (size_t)n * nb;
+        const block_q4_0 *col1 = col0 + nb;
+        int t = 0;
+        for (; t + 1 < c->T; t += 2) {
+            const block_q8_0 *xq0 = c->xq + (size_t)t * nb;
+            const block_q8_0 *xq1 = xq0 + nb;
+            float s[4];
+            dot4_q4_0_q8_0_8mm(col0, col1, xq0, xq1, nb, s);
+            c->out[(size_t)t * c->N + n] = s[0];
+            c->out[(size_t)t * c->N + n + 1] = s[1];
+            c->out[(size_t)(t + 1) * c->N + n] = s[2];
+            c->out[(size_t)(t + 1) * c->N + n + 1] = s[3];
+        }
+        for (; t < c->T; t++) {        /* odd row leftover */
+            const block_q8_0 *xq0 = c->xq + (size_t)t * nb;
+            float s[4];
+            dot4_q4_0_q8_0_8mm(col0, col1, xq0, xq0, nb, s);
+            c->out[(size_t)t * c->N + n] = s[0];
+            c->out[(size_t)t * c->N + n + 1] = s[1];
+        }
+    }
+    for (; n < i1; n++) {              /* odd column leftover */
+        const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
+        for (int t = 0; t < c->T; t++) {
+            const block_q8_0 *xq = c->xq + (size_t)t * nb;
+            dot_q4_0_q8_0(c->M, col, xq, &c->out[(size_t)t * c->N + n]);
+        }
+    }
+#else
     for (int n = i0; n < i1; n++) {
         const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
         for (int t = 0; t < c->T; t++) {
@@ -364,6 +478,7 @@ static void mm_worker_colT(void *arg, int i0, int i1) {
             c->out[(size_t)t * c->N + n] = s;
         }
     }
+#endif
 }
 
 static void matmul(float *out, const uint8_t *w, int M, int N, int T,
