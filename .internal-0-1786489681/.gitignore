@@ -1,8 +1,0 @@
-*.o
-qma
-qma-*
-probe
-build/
-work/*
-!work/*.c
-!work/*.py

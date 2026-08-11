@@ -54,3 +54,7 @@ clean:
 	rm -f qma probe tests/test_grammar tests/test_intern .platform-id
 
 .PHONY: all test clean
+
+# tool-call argument parsing regression (JSON escapes + dict keys)
+tests/test_toolparse: tests/test_toolparse.c src/toolparse.c src/tools.c src/json.c src/qma.h src/toolparse.h
+	$(CC) $(CFLAGS) -I src -o $@ tests/test_toolparse.c src/toolparse.c src/tools.c src/json.c src/intern.c src/selfctx.c src/thermal.c src/nn.c src/gguf.c src/tokenizer.c src/sampler.c src/align.c src/cl.c $(LDFLAGS)
