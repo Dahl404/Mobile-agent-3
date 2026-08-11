@@ -352,6 +352,23 @@ static void mm_worker_col(void *arg, int i0, int i1) {
 static void matmul(float *out, const uint8_t *w, int M, int N, int T,
                    block_q8_0 *xq, const float *x) {
     /* quantize input rows (threaded over T) */
+/* T > 1 prefill: parallel over output COLUMNS so the weights are read
+   ONCE per matmul (row-parallel re-reads them once per thread — 8x
+   bandwidth waste on long prefills). */
+static void mm_worker_colT(void *arg, int i0, int i1) {
+    mm_ctx *c = arg;
+    const int nb = c->M / QK4_0;
+    for (int n = i0; n < i1; n++) {
+        const block_q4_0 *col = (const block_q4_0 *)c->w + (size_t)n * nb;
+        for (int t = 0; t < c->T; t++) {
+            const block_q8_0 *xq = c->xq + (size_t)t * nb;
+            float s;
+            dot_q4_0_q8_0(c->M, col, xq, &s);
+            c->out[(size_t)t * c->N + n] = s;
+        }
+    }
+}
+
     for (int t = 0; t < T; t++)
         quantize_row_q8_0(x + (size_t)t * M, xq + (size_t)t * (M / QK4_0), M);
     mm_ctx c = { x, w, xq, out, T, M, N };
