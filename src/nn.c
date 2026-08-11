@@ -427,7 +427,6 @@ static void conv_worker(void *arg, int i0, int i1) {
 }
 
 /* ---------------- eval ---------------- */
-static int g_timing = 0;
 
 int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
              float *logits, int n_threads, int prefetch, int logits_all) {
@@ -456,20 +455,13 @@ int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
         for (int t = 0; t < T; t++) embed_row(m, tok[t], x + (size_t)t * n_embd);
 
         for (int il = 0; il < (int)cfg->n_layer; il++) {
-            if (getenv("MA3_DBG")) fprintf(stderr, "layer %d\n", il);
             const int n_kv = (int)cfg->head_count_kv[il];
             const int is_attn = n_kv > 0;
 
             rms_norm(xn, x, (const float *)m->layers[il].attn_norm, n_embd, T, cfg->rms_eps);
-            if (getenv("MA3_DUMP_DIR") && il == 0) {
-                char p[512];
-                snprintf(p, sizeof(p), "%s/operator_norm-0.f32", getenv("MA3_DUMP_DIR"));
-                FILE *f = fopen(p, "wb"); if (f) { fwrite(xn, sizeof(float), n_embd, f); fclose(f); }
-            }
 
             if (is_attn) {
                 const int wkv_dim = n_kv * hd;             /* 512 */
-                if (getenv("MA3_DBG")) fprintf(stderr, "  attn q\n");
                 matmul(sq, m->layers[il].wq, n_embd, n_embd, T, sq8, xn);
                 matmul(sk, m->layers[il].wk, n_embd, wkv_dim, T, sq8, xn);
                 matmul(sv, m->layers[il].wv, n_embd, wkv_dim, T, sq8, xn);
@@ -507,21 +499,11 @@ int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
             } else {
                 /* short-conv block: in_proj -> split -> b*x -> conv -> c* -> out_proj */
                 matmul(scin, m->layers[il].conv_in_proj, n_embd, 3 * n_embd, T, sq8, xn);
-                if (getenv("MA3_DUMP_DIR") && il == 0) {
-                    char p[512];
-                    snprintf(p, sizeof(p), "%s/conv_in_proj-0.f32", getenv("MA3_DUMP_DIR"));
-                    FILE *f = fopen(p, "wb"); if (f) { fwrite(scin, sizeof(float), 3 * n_embd, f); fclose(f); }
-                }
                 {
                     conv_ctx cc = { scin, (const float *)m->layers[il].conv,
                                     rs->conv_state[il], scx, T };
                     for (int t = 0; t < T; t++)
                         conv_worker(&cc, t, t + 1);
-                }
-                if (getenv("MA3_DUMP_DIR") && il == 0) {
-                    char p[512];
-                    snprintf(p, sizeof(p), "%s/conv_out_proj-0.f32", getenv("MA3_DUMP_DIR"));
-                    FILE *f = fopen(p, "wb"); if (f) { fwrite(scx, sizeof(float), n_embd, f); fclose(f); }
                 }
                 matmul(ra, m->layers[il].conv_out_proj, n_embd, n_embd, T, sq8, scx);
             }
@@ -531,27 +513,14 @@ int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
             rms_norm(xn, ra, (const float *)m->layers[il].ffn_norm, n_embd, T, cfg->rms_eps);
             matmul(su, m->layers[il].ffn_up, n_embd, n_ff, T, sq8, xn);
             matmul(sg, m->layers[il].ffn_gate, n_embd, n_ff, T, sq8, xn);
-            /* swiglu in place: su = silu(su) * sg */
-            for (size_t i = 0; i < (size_t)n_ff * T; i++) su[i] = (su[i] / (1.0f + expf(-su[i]))) * sg[i];
-            matmul(sffn_out, m->layers[il].ffn_down, n_ff, n_embd, T, sq8, su);
+            /* swiglu: silu(gate) * up, then down (llama.cpp: swiglu_split(gate, up)) */
+            for (size_t i = 0; i < (size_t)n_ff * T; i++) sg[i] = (sg[i] / (1.0f + expf(-sg[i]))) * su[i];
+            matmul(sffn_out, m->layers[il].ffn_down, n_ff, n_embd, T, sq8, sg);
             for (size_t i = 0; i < (size_t)n_embd * T; i++) x[i] = ra[i] + sffn_out[i];
-            if (getenv("MA3_DUMP_DIR")) {
-                /* residual after layer il, token 0 */
-                char p[512];
-                snprintf(p, sizeof(p), "%s/l_out-%d.f32", getenv("MA3_DUMP_DIR"), il);
-                FILE *f = fopen(p, "wb");
-                if (f) { fwrite(x, sizeof(float), n_embd, f); fclose(f); }
-            }
         }
 
         /* final norm + tied lm head (Q6_K) */
         rms_norm(xn, x, (const float *)m->token_embd_norm, n_embd, T, cfg->rms_eps);
-        if (getenv("MA3_DUMP_DIR")) {
-            char p[512];
-            snprintf(p, sizeof(p), "%s/result_norm.f32", getenv("MA3_DUMP_DIR"));
-            FILE *f = fopen(p, "wb");
-            if (f) { fwrite(xn, sizeof(float), n_embd, f); fclose(f); }
-        }
         if (logits_all) {
             for (int t = 0; t < T; t++) {
                 float *lg = logits + (size_t)(done + t) * m->n_vocab;
@@ -607,7 +576,7 @@ int runstate_init_kv(runstate_t *rs, int n_ctx, const char *path, int persist) {
     /* cfg not available here (static): sizes computed from max dims.
        Real sizing happens in nn.c via qma_eval using rs fields — the arena
        is over-allocated for the maximum supported config. */
-    const int n_embd = 2048, n_ff = 10752, n_head = 32, hd = 64;
+    const int n_embd = 2048, n_ff = 10752, hd = 64;
     const int n_attn = 8, n_kv = 8;
     /* KV arena: n_attn layers x 2 x n_kv x hd x n_ctx f16 */
     size_t kv_bytes = (size_t)n_attn * 2 * n_kv * hd * n_ctx * 2;
