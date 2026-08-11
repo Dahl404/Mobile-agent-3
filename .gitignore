@@ -6,3 +6,6 @@ build/
 work/*
 !work/*.c
 !work/*.py
+
+# runtime self-hosting mounts
+.internal-*/
