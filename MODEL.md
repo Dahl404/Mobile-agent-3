@@ -161,6 +161,31 @@ Rules that matter for the engine:
 - Assistant turn ends at `<|im_end|>` (which is eos → generation naturally halts)
 - The `CONTINUE_FINAL_MESSAGE_TAG ` (with trailing space) lets the model say "I'm not done" — the loop then feeds tool results back (folded as a user-style continuation) and keeps generating the same assistant turn
 
+## 7b. Tool calling protocol (LFM2.5-unique — do NOT use a generic parser)
+
+LFM2.5 uses a **pythonic function-call string format**, NOT JSON, NOT the qwen3 XML format ma2 parses. vLLM's `--tool-call-parser lfm2` is the reference (files saved in `work/`). llama.cpp's generic parser initially **rejected** this format (ggml-org/llama.cpp #23838) — a generic parser fails here, which is why ma3 needs its own.
+
+**Emission (model side):**
+```
+<|tool_call_start|>[get_weather(location="Paris"), search(query='news')]<|tool_call_end|>
+```
+- The inner text is a **Python list of function calls** — parsed with Python's `ast.parse` in vLLM, so values are Python literals: `'single'`/`"double"` quoted strings (with escapes), numbers, `True`/`False`/`None`, lists, dicts.
+- Multiple calls can be in one block, comma-separated at depth 0.
+- Call names may be dotted (`a.b.c(...)`); vLLM preserves the dotted form.
+- Content before the start sentinel and after the end sentinel both count as assistant content.
+
+**Echo quirk (must handle):** LFM2.5 frequently **echoes the call body after `<|tool_call_end|>`**, capped by a second `<|tool_call_end|>`. Everything through the last orphan end token is model garbage, not content (vLLM `_strip_echo`).
+
+**Fold-back (loop side):**
+1. The assistant turn (with its `<|tool_call_start|>[...]<|tool_call_end|>`) is closed with `<|im_end|>` (eos token 124900 — the model usually emits it itself).
+2. Results feed back as a **`tool` role message**: `<|im_start|>tool\n{result}<|im_end|>\n` (LFM2.5 dropped LFM2's `<|tool_response_start|>/<|tool_response_end|>` wrappers).
+3. Regenerate with `<|im_start|>assistant\n<think>` (the "continue final message" handshake).
+4. Without the tool-role message the model emits call markers and stalls (atenareply/lfm2.5-1.2b-noval-agentic README).
+
+**Tool advertisement:** system prompt preamble `List of tools: [{json tool definitions}]` (plain text — LFM2.5 has no `<|tool_list_start|>` wrappers; those were LFM2).
+
+**ma3 parser contract (port of vLLM lfm2_tool_parser):** detect `<|tool_call_start|>`…`<|tool_call_end|>` in the stream; inner text must match `[.*]`; split top-level calls depth-aware; per call: dotted name + `key=value` kwargs → **JSON args object** (tools.c consumes JSON); validate bracket balance + no trailing `=`/`:`/partial param (make_valid_python rules) before accepting a call.
+
 ## 8. Context / KV economics (the "infinite context" case)
 
 | component | size | growth |
