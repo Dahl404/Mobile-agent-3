@@ -42,8 +42,8 @@ tests/test_intern: tests/test_intern.c src/intern.c src/intern.h src/selfctx.c s
 	$(CC) $(CFLAGS) -I src -o $@ tests/test_intern.c src/selfctx.c $(LDFLAGS)
 
 # loader probe: parse + bind the lfm2 GGUF without the agent
-probe: tests/probe_load.c src/gguf.c src/tokenizer.c src/selfctx.c src/intern.c src/selfctx.h src/intern.h src/qma.h
-	$(CC) $(CFLAGS) -I src -o $@ tests/probe_load.c src/gguf.c src/tokenizer.c src/selfctx.c src/intern.c $(LDFLAGS)
+probe: tests/probe_load.c src/gguf.c src/tokenizer.c src/nn.c src/selfctx.c src/intern.c src/selfctx.h src/intern.h src/qma.h
+	$(CC) $(CFLAGS) -I src -o $@ tests/probe_load.c src/gguf.c src/tokenizer.c src/nn.c src/selfctx.c src/intern.c $(LDFLAGS)
 
 test: tests/test_grammar tests/test_intern probe
 	./tests/test_grammar

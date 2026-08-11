@@ -268,6 +268,7 @@ uint64_t qma_hash64(const void *data, size_t len);
 void     dequant_row_q4_0(const block_q4_0 *x, float *y, int64_t k);
 void     dequant_row_q6_k(const block_q6_k *x, float *y, int64_t k);
 void     dot_q4_0_q8_0(int n, const block_q4_0 *x, const block_q8_0 *y, float *s);
+float    dot_q6_k_q8_0_256(const block_q6_k *x, const block_q8_0 *y);
 void     quantize_row_q8_0(const float *x, block_q8_0 *y, int64_t k);
 
 #endif /* QMA_H */

@@ -4,6 +4,8 @@
  *   sampler_pick()       — grammar-masked candidates + top-p + sample
  * The grammar filter runs between them (see agent.c / grammar.c). */
 #include "qma.h"
+#include <stdlib.h>
+#include <math.h>
 
 static uint64_t rng_next(uint64_t *s) {
     *s ^= *s >> 12;

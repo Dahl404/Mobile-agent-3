@@ -2,6 +2,9 @@
  * the runtime config and every weight pointer, verify tokenizer tables. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include <time.h>
 #include "qma.h"
 
 int main(int argc, char **argv) {
@@ -96,6 +99,83 @@ int main(int argc, char **argv) {
         printf("  bos+hi -> '%s' (%d ids)\n", dec, n);
         if (n > 0 && ids[0] != (int)m.id_bos) { printf("  bos partition FAIL\n"); ok2 = 0; }
         if (ok2) printf("TOKENIZER OK\n");
+    }
+
+    /* ---- kernel cross-checks: quant dot vs full dequant ---- */
+    {
+        int okk = 1;
+        /* q4_0: take blk.0.ffn_gate's first 128 weights */
+        const block_q4_0 *w4 = (const block_q4_0 *)m.layers[0].ffn_gate;
+        float ref[128], act[128];
+        dequant_row_q4_0(w4, ref, 128);
+        srand(1234);
+        for (int i = 0; i < 128; i++) act[i] = (float)((rand() % 2000) - 1000) / 100.0f;
+        block_q8_0 q8[4];
+        quantize_row_q8_0(act, q8, 128);
+        float dref = 0, ddot = 0;
+        for (int i = 0; i < 128; i++) dref += ref[i] * act[i];
+        dot_q4_0_q8_0(128, w4, q8, &ddot);
+        float rel = dref ? fabsf(dref - ddot) / fabsf(dref) : 0;
+        printf("  q4_0 dot rel err: %.6f (ref %.4f dot %.4f)\n", rel, dref, ddot);
+        if (rel > 2e-2) { printf("  q4_0 dot FAIL\n"); okk = 0; }   /* q8_0 act quant ~1% */
+        /* q6_k: token_embd column 0 first 256 weights */
+        const int nb6 = m.cfg.n_embd / QK6_K;
+        const block_q6_k *emb0 = (const block_q6_k *)m.token_embd + 0 * nb6;
+        float ref6[256];
+        dequant_row_q6_k(emb0, ref6, 256);
+        float act6[256];
+        for (int i = 0; i < 256; i++) act6[i] = (float)((rand() % 2000) - 1000) / 100.0f;
+        block_q8_0 q86[8];
+        quantize_row_q8_0(act6, q86, 256);
+        float dref6 = 0;
+        for (int i = 0; i < 256; i++) dref6 += ref6[i] * act6[i];
+        float ddot6 = dot_q6_k_q8_0_256(emb0, q86);
+        float rel6 = dref6 ? fabsf(dref6 - ddot6) / fabsf(dref6) : 0;
+        printf("  q6_k dot rel err: %.6f (ref %.4f dot %.4f)\n", rel6, dref6, ddot6);
+        if (rel6 > 2e-2) { printf("  q6_k dot FAIL\n"); okk = 0; }
+        if (okk) printf("KERNELS OK\n");
+    }
+
+    /* ---- eval smoke: deterministic, finite, sane argmax ---- */
+    {
+        int okv = 1;
+        runstate_t rs;
+        if (runstate_init(&rs, 1024) != 0) { printf("  runstate FAIL\n"); okv = 0; }
+        else {
+            int ids[256];
+            int n = qma_tokenize(&m, "<|im_start|>user\nHello there!<|im_end|>", ids, 256);
+            float lg1[N_VOCAB], lg2[N_VOCAB];
+            double t0 = 0;
+            {
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                t0 = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+            }
+            if (qma_eval(&m, &rs, ids, n, lg1, 4, 0, 0) != 0) { printf("  eval FAIL\n"); okv = 0; }
+            else {
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                double dt = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9 - t0;
+                int nfin = 0, bad = 0;
+                float mx = -1e30f; int am = -1;
+                for (int v = 0; v < m.n_vocab; v++) {
+                    if (!isfinite(lg1[v])) bad++;
+                    else { nfin++; if (lg1[v] > mx) { mx = lg1[v]; am = v; } }
+                }
+                printf("  eval: %d tokens in %.2fs, finite %d/%d, argmax %d '%s'\n",
+                       n, dt, nfin, m.n_vocab, am, am >= 0 ? (m.tok_text[am] ? m.tok_text[am] : "?") : "?");
+                if (bad > 0) { printf("  eval NONFINITE: %d\n", bad); okv = 0; }
+                /* deterministic: fresh state, same result */
+                runstate_t rs2;
+                runstate_init(&rs2, 1024);
+                qma_eval(&m, &rs2, ids, n, lg2, 4, 0, 0);
+                float mdiff = 0;
+                for (int v = 0; v < m.n_vocab; v++) mdiff = fmaxf(mdiff, fabsf(lg1[v] - lg2[v]));
+                printf("  determinism max diff: %.8f (n_pos %d -> %d)\n", mdiff, rs.n_pos, rs2.n_pos);
+                if (mdiff > 1e-3f || rs.n_pos != n || rs2.n_pos != n) { printf("  determinism FAIL\n"); okv = 0; }
+                runstate_free(&rs2);
+            }
+            runstate_free(&rs);
+        }
+        if (okv) printf("EVAL OK\n");
     }
 
     int ok = (c->n_layer == 30 && c->n_embd == 2048 && c->n_head == 32 &&
