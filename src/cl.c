@@ -80,50 +80,69 @@ static int cl_load_icd(void) {
 }
 
 /* ---------------- kernels ---------------- */
+/* Production llama.cpp "noshuffle" GEMM shape: 8x4 thread tile,
+ * vector-scalar dequant (no per-element converts), half8 accumulators,
+ * zero barriers, Adreno full-wave subgroup. Weights: q[K/4][N] ushorts
+ * (nibble j = weight k=4q+j), d[K/32][N] half scales. B is [K][Tpad]
+ * fp16 halves (transposed activations). Output C[T][N] fp32 row-major. */
 static const char *CL_SRC =
 "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n"
-"#define TT 16\n#define NT 128\n#define KC 64\n"
-"float hsum8(float8 f) { return f.s0+f.s1+f.s2+f.s3+f.s4+f.s5+f.s6+f.s7; }\n"
-"__kernel void gemm(__global const half *A, __global const half *B, __global float *C, int T, int K, int N) {\n"
-"  __local half Bs[NT][KC];\n"
-"  int t = get_group_id(0) * TT + get_local_id(0);\n"
-"  int n0 = get_group_id(1) * NT;\n"
-"  int cbase = get_local_id(1) * 8;\n"
-"  half8 acc0 = (half8)0.0h, acc1 = (half8)0.0h, acc2 = (half8)0.0h, acc3 = (half8)0.0h;\n"
-"  half8 acc4 = (half8)0.0h, acc5 = (half8)0.0h, acc6 = (half8)0.0h, acc7 = (half8)0.0h;\n"
-"  for (int k0 = 0; k0 < K; k0 += KC) {\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    for (int j = get_local_id(0); j < NT; j += 16)\n"
-"      for (int i = get_local_id(1); i < KC; i += 16) {\n"
-"        int col = n0 + j;\n"
-"        if (col < N) Bs[j][i] = B[(size_t)col * K + k0 + i];\n"
-"      }\n"
-"    barrier(CLK_LOCAL_MEM_FENCE);\n"
-"    if (t < T && n0 < N) {\n"
-"      const __global half *arow = A + (size_t)t * K + k0;\n"
-"      for (int k = 0; k < KC; k += 8) {\n"
-"        half8 av = vload8(0, arow + k);\n"
-"        acc0 += av * vload8(0, &Bs[cbase+0][k]);\n"
-"        acc1 += av * vload8(0, &Bs[cbase+1][k]);\n"
-"        acc2 += av * vload8(0, &Bs[cbase+2][k]);\n"
-"        acc3 += av * vload8(0, &Bs[cbase+3][k]);\n"
-"        acc4 += av * vload8(0, &Bs[cbase+4][k]);\n"
-"        acc5 += av * vload8(0, &Bs[cbase+5][k]);\n"
-"        acc6 += av * vload8(0, &Bs[cbase+6][k]);\n"
-"        acc7 += av * vload8(0, &Bs[cbase+7][k]);\n"
-"      }\n"
-"      int c = n0 + cbase;\n"
-"      if (c+0 < N) C[(size_t)t * N + c+0] = hsum8(convert_float8(acc0));\n"
-"      if (c+1 < N) C[(size_t)t * N + c+1] = hsum8(convert_float8(acc1));\n"
-"      if (c+2 < N) C[(size_t)t * N + c+2] = hsum8(convert_float8(acc2));\n"
-"      if (c+3 < N) C[(size_t)t * N + c+3] = hsum8(convert_float8(acc3));\n"
-"      if (c+4 < N) C[(size_t)t * N + c+4] = hsum8(convert_float8(acc4));\n"
-"      if (c+5 < N) C[(size_t)t * N + c+5] = hsum8(convert_float8(acc5));\n"
-"      if (c+6 < N) C[(size_t)t * N + c+6] = hsum8(convert_float8(acc6));\n"
-"      if (c+7 < N) C[(size_t)t * N + c+7] = hsum8(convert_float8(acc7));\n"
-"    }\n"
-"  }\n"
+"__kernel void prep_act(__global const float *x, __global half *xt, int T, int M, int Tpad) {\n"
+"  int id = get_global_id(0);\n"
+"  if (id >= M * Tpad) return;\n"
+"  int t = id % Tpad;\n"
+"  int m = id / Tpad;\n"
+"  xt[id] = (t < T) ? (half)x[(size_t)t * M + m] : 0.0h;\n"
 "}\n"
+"__kernel void gemm_q4(__global const ushort *q, __global const half *d,\n"
+"                     __global const half *B, __global float *C,\n"
+"                     int N, int Tpad, int K, int T) {\n"
+"  int gy = get_global_id(0);\n"
+"  int gx = get_global_id(1);\n"
+"  half8 c0 = (half8)0.0h, c1 = (half8)0.0h, c2 = (half8)0.0h, c3 = (half8)0.0h;\n"
+"  const __global half *Bk = B + (size_t)(gy << 3);\n"
+"  const __global ushort *qk = q + (gx << 2);\n"
+"  const __global half *dk = d + (gx << 2);\n"
+"  for (int i = 0; i < K; i += 4) {\n"
+"    ushort4 bits = vload4(0, qk + (size_t)(i >> 2) * N);\n"
+"    half4 scl = vload4(0, dk + (size_t)(i >> 5) * N);\n"
+"    half8 Bv = vload8(0, Bk + (size_t)i * Tpad);\n"
+"    half4 w;\n"
+"    w.s0 = (half)((bits.s0 & 0xF) - 8) * scl.s0;\n"
+"    w.s1 = (half)((bits.s1 & 0xF) - 8) * scl.s1;\n"
+"    w.s2 = (half)((bits.s2 & 0xF) - 8) * scl.s2;\n"
+"    w.s3 = (half)((bits.s3 & 0xF) - 8) * scl.s3;\n"
+"    c0 += Bv * w.s0; c1 += Bv * w.s1; c2 += Bv * w.s2; c3 += Bv * w.s3;\n"
+"    Bv = vload8(0, Bk + (size_t)(i + 1) * Tpad);\n"
+"    w.s0 = (half)(((bits.s0 >> 4) & 0xF) - 8) * scl.s0;\n"
+"    w.s1 = (half)(((bits.s1 >> 4) & 0xF) - 8) * scl.s1;\n"
+"    w.s2 = (half)(((bits.s2 >> 4) & 0xF) - 8) * scl.s2;\n"
+"    w.s3 = (half)(((bits.s3 >> 4) & 0xF) - 8) * scl.s3;\n"
+"    c0 += Bv * w.s0; c1 += Bv * w.s1; c2 += Bv * w.s2; c3 += Bv * w.s3;\n"
+"    Bv = vload8(0, Bk + (size_t)(i + 2) * Tpad);\n"
+"    w.s0 = (half)(((bits.s0 >> 8) & 0xF) - 8) * scl.s0;\n"
+"    w.s1 = (half)(((bits.s1 >> 8) & 0xF) - 8) * scl.s1;\n"
+"    w.s2 = (half)(((bits.s2 >> 8) & 0xF) - 8) * scl.s2;\n"
+"    w.s3 = (half)(((bits.s3 >> 8) & 0xF) - 8) * scl.s3;\n"
+"    c0 += Bv * w.s0; c1 += Bv * w.s1; c2 += Bv * w.s2; c3 += Bv * w.s3;\n"
+"    Bv = vload8(0, Bk + (size_t)(i + 3) * Tpad);\n"
+"    w.s0 = (half)(((bits.s0 >> 12) & 0xF) - 8) * scl.s0;\n"
+"    w.s1 = (half)(((bits.s1 >> 12) & 0xF) - 8) * scl.s1;\n"
+"    w.s2 = (half)(((bits.s2 >> 12) & 0xF) - 8) * scl.s2;\n"
+"    w.s3 = (half)(((bits.s3 >> 12) & 0xF) - 8) * scl.s3;\n"
+"    c0 += Bv * w.s0; c1 += Bv * w.s1; c2 += Bv * w.s2; c3 += Bv * w.s3;\n"
+"  }\n"
+"  int idx = (gy << 3) * N + (gx << 2);\n"
+"  if ((gy << 3) + 0 < T) vstore4((float4)(c0.s0, c1.s0, c2.s0, c3.s0), 0, C + idx + 0 * N);\n"
+"  if ((gy << 3) + 1 < T) vstore4((float4)(c0.s1, c1.s1, c2.s1, c3.s1), 0, C + idx + 1 * N);\n"
+"  if ((gy << 3) + 2 < T) vstore4((float4)(c0.s2, c1.s2, c2.s2, c3.s2), 0, C + idx + 2 * N);\n"
+"  if ((gy << 3) + 3 < T) vstore4((float4)(c0.s3, c1.s3, c2.s3, c3.s3), 0, C + idx + 3 * N);\n"
+"  if ((gy << 3) + 4 < T) vstore4((float4)(c0.s4, c1.s4, c2.s4, c3.s4), 0, C + idx + 4 * N);\n"
+"  if ((gy << 3) + 5 < T) vstore4((float4)(c0.s5, c1.s5, c2.s5, c3.s5), 0, C + idx + 5 * N);\n"
+"  if ((gy << 3) + 6 < T) vstore4((float4)(c0.s6, c1.s6, c2.s6, c3.s6), 0, C + idx + 6 * N);\n"
+"  if ((gy << 3) + 7 < T) vstore4((float4)(c0.s7, c1.s7, c2.s7, c3.s7), 0, C + idx + 7 * N);\n"
+"}\n"
+"float hsum8(float8 f) { return f.s0+f.s1+f.s2+f.s3+f.s4+f.s5+f.s6+f.s7; }\n"
 "__kernel void lmhead(__global const half *x, __global const half *emb, __global float *logits, int K) {\n"
 "  int v = get_global_id(0);\n"
 "  const __global half *col = emb + (size_t)v * K;\n"
@@ -144,20 +163,25 @@ static inline unsigned short f32_to_f16(float f) {
 #endif
 }
 
-/* pre-dequant a Q4_0 [M][N] column-major weight matrix to fp16 */
-static void dequant_q4_f16(const uint8_t *w, unsigned short *out, int M, int N) {
+/* prep Q4_0 [M][N] (column n = contiguous blocks) into the noshuffle
+ * layout: q[(k/4)*N + n] = ushort, nibble j = weight (n, k = 4(k/4)+j);
+ * d[(k/32)*N + n] = block scale (fp16). Same size as the source. */
+static void prep_q4_noshuffle(const uint8_t *w, int M, int N, unsigned short *q, unsigned short *d) {
     const int nb = M / 32;
     for (int n = 0; n < N; n++) {
         const uint8_t *col = w + (size_t)n * nb * 18;
-        unsigned short *oc = out + (size_t)n * M;
         for (int b = 0; b < nb; b++) {
             const uint8_t *blk = col + (size_t)b * 18;
-            unsigned short d; memcpy(&d, blk, 2);
-            float df = half_to_float(d);
+            memcpy(&d[(size_t)b * N + n], blk, 2);
             const uint8_t *qs = blk + 2;
-            for (int j = 0; j < 16; j++) {
-                oc[b*32 + j]      = f32_to_f16(df * (float)((qs[j] & 0x0F) - 8));
-                oc[b*32 + j + 16] = f32_to_f16(df * (float)((qs[j] >> 4) - 8));
+            for (int i = 0; i < 8; i++) {
+                unsigned u = 0;
+                for (int j = 0; j < 4; j++) {
+                    int kl = 4 * i + j;   /* local weight index within block (0..31) */
+                    /* LFM2.5 file layout (i8mm-optimized): qs[kl & 15], nibble (kl >> 4) */
+                    u |= (unsigned)((qs[kl & 15] >> (4 * (kl >> 4))) & 0xF) << (4 * j);
+                }
+                q[((size_t)b * 8 + i) * N + n] = (unsigned short)u;
             }
         }
     }
@@ -202,11 +226,22 @@ static int wtab_add(cl_engine_t *e, uint8_t *w, int M, int N) {
     cw->w = w;
     cw->M = M;
     cw->N = N;
-    cw->f16 = malloc((size_t)M * N * 2);
-    dequant_q4_f16(w, cw->f16, M, N);
-    cw->buf = clCreateBuffer(e->ctx, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR,
-                             (size_t)M * N * 2, cw->f16, NULL);
+    unsigned short *q = malloc((size_t)(M / 4) * N * 2);
+    unsigned short *d = malloc((size_t)(M / 32) * N * 2);
+    prep_q4_noshuffle(w, M, N, q, d);
+    cw->m_q = clCreateBuffer(e->ctx, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR,
+                             (size_t)(M / 4) * N * 2, q, NULL);
+    cw->m_d = clCreateBuffer(e->ctx, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR,
+                             (size_t)(M / 32) * N * 2, d, NULL);
+    cw->q = q; cw->d = d;
     return 0;
+}
+
+/* register an arbitrary Q4_0 [M][N] weight tensor with the GPU engine
+ * (column n = nb contiguous blocks). Returns 0 on success. */
+int cl_register_weight(cl_engine_t *e, uint8_t *w, int M, int N) {
+    if (!e->ok || M % 32 != 0) return -1;
+    return wtab_add(e, w, M, N);
 }
 
 int cl_init(cl_engine_t *e, qma_t *m) {
@@ -229,9 +264,10 @@ int cl_init(cl_engine_t *e, qma_t *m) {
         fprintf(stderr, "cl: kernel build failed:\n%s\n", log);
         return -1;
     }
-    e->k_gemm = clCreateKernel(e->prog, "gemm", &rc);
+    e->k_prep = clCreateKernel(e->prog, "prep_act", &rc);
+    e->k_gemm = clCreateKernel(e->prog, "gemm_q4", &rc);
     e->k_lmhead = clCreateKernel(e->prog, "lmhead", &rc);
-    if (!e->k_gemm || !e->k_lmhead) return -1;
+    if (!e->k_prep || !e->k_gemm || !e->k_lmhead) return -1;
 
     /* pre-dequant all Q4_0 weight tensors + the Q6_K embedding.
        MA3_CL_MIN=1 limits to the first tensor (test footprint). */
@@ -267,15 +303,17 @@ int cl_init(cl_engine_t *e, qma_t *m) {
                                   (size_t)c->n_embd * m->n_vocab * 2, e->emb_f16, NULL);
     }
 
-    /* scratch buffers */
-    e->act_cap = (size_t)512 * c->n_embd * 2;
-    e->act_f16 = malloc(e->act_cap);
-    e->out_cap = (size_t)512 * c->n_ff * 4;
-    e->out_f32 = malloc(e->out_cap);
-    e->m_act = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->act_cap, NULL, NULL);
+    /* scratch buffers: x fp32 [T*M], xt fp16 [M*Tpad], out fp32 [T*N].
+       M/N max = max(n_embd, n_ff); T max = 512 (prefill chunks). */
+    int mmax = (int)c->n_embd > (int)c->n_ff ? (int)c->n_embd : (int)c->n_ff;
+    e->x_cap = (size_t)512 * mmax * 4;
+    e->xt_cap = (size_t)512 * mmax * 2;
+    e->out_cap = (size_t)512 * mmax * 4;
+    e->m_x = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->x_cap, NULL, NULL);
+    e->m_xt = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->xt_cap, NULL, NULL);
     e->m_out = clCreateBuffer(e->ctx, CL_MEM_READ_WRITE, e->out_cap, NULL, NULL);
 
-    fprintf(stderr, "qma: OpenCL GPU ready (Adreno) — %d weight tensors pre-dequantized\n", e->n_wtab);
+    fprintf(stderr, "qma: OpenCL GPU ready (Adreno) — %d weight tensors in noshuffle q4\n", e->n_wtab);
     e->ok = 1;
     return 0;
 }
@@ -286,17 +324,19 @@ void cl_free(cl_engine_t *e) {
     if (!e) return;
     if (e->m_emb) clReleaseMemObject(e->m_emb);
     if (e->m_out) clReleaseMemObject(e->m_out);
-    if (e->m_act) clReleaseMemObject(e->m_act);
+    if (e->m_xt) clReleaseMemObject(e->m_xt);
+    if (e->m_x) clReleaseMemObject(e->m_x);
     for (int i = 0; i < e->n_wtab; i++) {
-        if (e->wtab[i].buf) clReleaseMemObject(e->wtab[i].buf);
-        free(e->wtab[i].f16);
+        if (e->wtab[i].m_q) clReleaseMemObject(e->wtab[i].m_q);
+        if (e->wtab[i].m_d) clReleaseMemObject(e->wtab[i].m_d);
+        free(e->wtab[i].q);
+        free(e->wtab[i].d);
     }
     free(e->wtab);
     free(e->emb_f16);
-    free(e->act_f16);
-    free(e->out_f32);
     if (e->k_lmhead) clReleaseKernel(e->k_lmhead);
     if (e->k_gemm) clReleaseKernel(e->k_gemm);
+    if (e->k_prep) clReleaseKernel(e->k_prep);
     if (e->prog) clReleaseProgram(e->prog);
     if (e->q) clReleaseCommandQueue(e->q);
     if (e->ctx) clReleaseContext(e->ctx);
@@ -315,20 +355,34 @@ int cl_matmul_q4(cl_engine_t *e, const uint8_t *w, int M, int N, int T,
     if (!e->ok) return -1;
     cl_weight_t *cw = wtab_find(e, w);
     if (!cw || cw->M != M || cw->N != N) return -1;
-    if ((size_t)T * M * 2 > e->act_cap || (size_t)T * N * 4 > e->out_cap) return -1;
-    /* activations f32 -> f16, upload */
-    for (int i = 0; i < T * M; i++) e->act_f16[i] = f32_to_f16(x[i]);
-    clEnqueueWriteBuffer(e->q, e->m_act, CL_FALSE, 0, (size_t)T * M * 2, e->act_f16, 0, NULL, NULL);
-    clSetKernelArg(e->k_gemm, 0, sizeof(cl_mem), &e->m_act);
-    clSetKernelArg(e->k_gemm, 1, sizeof(cl_mem), &cw->buf);
-    clSetKernelArg(e->k_gemm, 2, sizeof(cl_mem), &e->m_out);
-    int Td = T, Kd = M, Nd = N;
-    clSetKernelArg(e->k_gemm, 3, sizeof(int), &Td);
-    clSetKernelArg(e->k_gemm, 4, sizeof(int), &Kd);
-    clSetKernelArg(e->k_gemm, 5, sizeof(int), &Nd);
-    size_t lsz[2] = { 16, 16 };
-    size_t gsz[2] = { ((size_t)T + 15) / 16 * 16, ((size_t)N + 63) / 64 * 64 };
-    cl_int rc = clEnqueueNDRangeKernel(e->q, e->k_gemm, 2, NULL, gsz, lsz, 0, NULL, NULL);
+    if ((size_t)T * M * 4 > e->x_cap || (size_t)T * N * 4 > e->out_cap) return -1;
+    int Tpad = (T + 7) & ~7;
+    if ((size_t)M * Tpad * 2 > e->xt_cap) return -1;
+    cl_int rc;
+    rc = clEnqueueWriteBuffer(e->q, e->m_x, CL_FALSE, 0, (size_t)T * M * 4, x, 0, NULL, NULL);
+    if (rc != CL_SUCCESS) return -1;
+    /* fp32 [T][M] -> fp16 [M][Tpad] (transposed, zero-padded) */
+    clSetKernelArg(e->k_prep, 0, sizeof(cl_mem), &e->m_x);
+    clSetKernelArg(e->k_prep, 1, sizeof(cl_mem), &e->m_xt);
+    clSetKernelArg(e->k_prep, 2, sizeof(int), &T);
+    clSetKernelArg(e->k_prep, 3, sizeof(int), &M);
+    clSetKernelArg(e->k_prep, 4, sizeof(int), &Tpad);
+    size_t pgs = (size_t)M * Tpad;
+    rc = clEnqueueNDRangeKernel(e->q, e->k_prep, 1, NULL, &pgs, NULL, 0, NULL, NULL);
+    if (rc != CL_SUCCESS) return -1;
+    /* noshuffle q4 GEMM: y[T][N] = xt[M][Tpad]^T * W */
+    clSetKernelArg(e->k_gemm, 0, sizeof(cl_mem), &cw->m_q);
+    clSetKernelArg(e->k_gemm, 1, sizeof(cl_mem), &cw->m_d);
+    clSetKernelArg(e->k_gemm, 2, sizeof(cl_mem), &e->m_xt);
+    clSetKernelArg(e->k_gemm, 3, sizeof(cl_mem), &e->m_out);
+    clSetKernelArg(e->k_gemm, 4, sizeof(int), &N);
+    clSetKernelArg(e->k_gemm, 5, sizeof(int), &Tpad);
+    clSetKernelArg(e->k_gemm, 6, sizeof(int), &M);
+    clSetKernelArg(e->k_gemm, 7, sizeof(int), &T);
+    size_t gsz[2] = { ((size_t)T + 7) / 8, ((size_t)N + 3) / 4 };
+    size_t gx_lsz = (N / 4 >= 128) ? 128 : ((N / 4 >= 64) ? 64 : ((size_t)N / 4 > 0 ? (size_t)N / 4 : 1));
+    size_t lsz[2] = { 1, gx_lsz };
+    rc = clEnqueueNDRangeKernel(e->q, e->k_gemm, 2, NULL, gsz, lsz, 0, NULL, NULL);
     if (rc != CL_SUCCESS) return -1;
     clFinish(e->q);
     clEnqueueReadBuffer(e->q, e->m_out, CL_TRUE, 0, (size_t)T * N * 4, y, 0, NULL, NULL);
@@ -338,10 +392,11 @@ int cl_matmul_q4(cl_engine_t *e, const uint8_t *w, int M, int N, int T,
 int cl_lm_head(cl_engine_t *e, const float *x, float *logits) {
     if (!e->ok) return -1;
     const int K = e->n_embd;
-    if ((size_t)K * 2 > e->act_cap) return -1;
-    for (int i = 0; i < K; i++) e->act_f16[i] = f32_to_f16(x[i]);
-    clEnqueueWriteBuffer(e->q, e->m_act, CL_FALSE, 0, (size_t)K * 2, e->act_f16, 0, NULL, NULL);
-    clSetKernelArg(e->k_lmhead, 0, sizeof(cl_mem), &e->m_act);
+    if ((size_t)K * 2 > e->xt_cap) return -1;
+    unsigned short local_f16[2048];
+    for (int i = 0; i < K; i++) local_f16[i] = f32_to_f16(x[i]);
+    clEnqueueWriteBuffer(e->q, e->m_xt, CL_FALSE, 0, (size_t)K * 2, local_f16, 0, NULL, NULL);
+    clSetKernelArg(e->k_lmhead, 0, sizeof(cl_mem), &e->m_xt);
     clSetKernelArg(e->k_lmhead, 1, sizeof(cl_mem), &e->m_emb);
     clSetKernelArg(e->k_lmhead, 2, sizeof(cl_mem), &e->m_out);
     int Kd = K;

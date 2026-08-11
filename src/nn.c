@@ -12,6 +12,7 @@
  * Reference: llama.cpp src/models/lfm2.cpp.
  */
 #include "qma.h"
+#include "cl.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -481,8 +482,28 @@ static void mm_worker_colT(void *arg, int i0, int i1) {
 #endif
 }
 
+/* ---------------- GPU offload (OpenCL, lazy) ---------------- */
+static cl_engine_t g_cl;
+static int g_cl_state = 0;      /* 0=uninit, 1=ok, -1=failed/disabled */
+
+static void cl_maybe_init(qma_t *m) {
+    if (g_cl_state) return;
+    g_cl_state = -1;
+    if (getenv("MA3_NO_CL")) return;
+    if (cl_init(&g_cl, m) == 0) g_cl_state = 1;
+}
+
+/* route a T>1 Q4_0 matmul to the GPU; returns 0 on success (else -1:
+ * caller keeps the CPU path). */
+static int cl_try_matmul(const uint8_t *w, int M, int N, int T,
+                         const float *x, float *out) {
+    if (g_cl_state != 1 || T <= 1) return -1;
+    return cl_matmul_q4(&g_cl, w, M, N, T, x, out);
+}
+
 static void matmul(float *out, const uint8_t *w, int M, int N, int T,
                    block_q8_0 *xq, const float *x) {
+    if (cl_try_matmul(w, M, N, T, x, out) == 0) return;
     /* quantize input rows (threaded over T) */
     for (int t = 0; t < T; t++)
         quantize_row_q8_0(x + (size_t)t * M, xq + (size_t)t * (M / QK4_0), M);
@@ -693,6 +714,7 @@ int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
              float *logits, int n_threads, int prefetch, int logits_all) {
     (void)prefetch;
     pool_init(n_threads);
+    if (n_tokens > 1) cl_maybe_init(m);
     const model_config_t *cfg = &m->cfg;
     const int n_embd = (int)cfg->n_embd;
     const int n_ff = (int)cfg->n_ff;

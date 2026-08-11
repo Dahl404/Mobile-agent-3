@@ -85,7 +85,7 @@ static int py_literal_to_json(const char **pp, char **op, char *oe) {
                     case 't': EMITS("\\t"); break;
                     case 'r': EMITS("\\r"); break;
                     case '\\': EMITS("\\\\"); break;
-                    case '\'': EMITS("\\'"); break;
+                    case '\'': EMIT('\''); break;   /* JSON has no \' escape: a raw ' is valid in a "-quoted string */
                     case '"': EMITS("\\\""); break;
                     case 'u': {
                         if (isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
@@ -157,6 +157,7 @@ static int py_literal_to_json(const char **pp, char **op, char *oe) {
             p = skip_ws(p);
             if (*p != ':') return -1;
             p++;
+            EMIT(':');
             if (py_literal_to_json(&p, &o, oe) != 0) return -1;
             first = 0;
         }

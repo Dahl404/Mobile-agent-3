@@ -14,11 +14,11 @@ else
 ARCH_NATIVE := -march=native
 endif
 CFLAGS  += $(ARCH_NATIVE) -ffast-math -fomit-frame-pointer -pthread
-LDFLAGS ?= -lm -pthread
+LDFLAGS ?= -lm -pthread -ldl
 
-ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/intern.c src/align.c src/platform_id.c
+ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/intern.c src/align.c src/platform_id.c src/cl.c
 AGENT  = src/json.c src/toolparse.c src/tools.c src/thermal.c src/selfctx.c src/agent.c
-HDR    = src/qma.h src/align.h src/json.h src/toolparse.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h
+HDR    = src/qma.h src/cl.h src/align.h src/json.h src/toolparse.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h
 
 all: qma
 
