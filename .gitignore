@@ -3,9 +3,10 @@ qma
 qma-*
 probe
 build/
-work/*
-!work/*.c
-!work/*.py
+work/
+probe
+probe_dbg
+recipe.txt
 
 # runtime self-hosting mounts
 .internal-*/

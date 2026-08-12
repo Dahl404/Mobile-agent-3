@@ -58,3 +58,11 @@ clean:
 # tool-call argument parsing regression (JSON escapes + dict keys)
 tests/test_toolparse: tests/test_toolparse.c src/toolparse.c src/tools.c src/json.c src/qma.h src/toolparse.h
 	$(CC) $(CFLAGS) -I src -o $@ tests/test_toolparse.c src/toolparse.c src/tools.c src/json.c src/intern.c src/selfctx.c src/thermal.c src/nn.c src/gguf.c src/tokenizer.c src/sampler.c src/align.c src/cl.c $(LDFLAGS)
+
+# GPU harnesses (need the engine core for the model + CPU reference)
+CLTEST_SRC = tests/cltest.c src/cl.c src/nn.c src/gguf.c src/tokenizer.c src/sampler.c \
+             src/align.c src/intern.c src/json.c src/selfctx.c src/tools.c src/toolparse.c src/thermal.c
+tests/cltest: $(CLTEST_SRC) src/cl.h
+	$(CC) $(CFLAGS) -I src -o $@ $(CLTEST_SRC) $(LDFLAGS)
+tests/cltiny: $(patsubst tests/cltest.c,tests/cltiny.c,$(CLTEST_SRC)) src/cl.h
+	$(CC) $(CFLAGS) -I src -o $@ $(patsubst tests/cltest.c,tests/cltiny.c,$(CLTEST_SRC)) $(LDFLAGS)

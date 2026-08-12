@@ -39,24 +39,7 @@ int main(int argc, char **argv) {
             if (rel > 0.05 && ab > 1e-3) bad++;
         }
         printf("absmax=%.5f  bad(rel>5%%,abs>1e-3)=%d\n", maxabs, bad);
-        {
-            int shown = 0;
-            for (int i = 0; i < 4*N; i++) {
-                double den = fabs(ycpu[i]) > 1e-6 ? fabs(ycpu[i]) : 1e-6;
-                double rel = fabs(ygpu[i] - ycpu[i]) / den;
-                double ab = fabs(ygpu[i] - ycpu[i]);
-                if (rel > 0.05 && ab > 1e-3 && shown < 12) {
-                    printf("  bad[%d] t=%d n=%d cpu=%.4f gpu=%.4f\n", i, i/N, i%N, ycpu[i], ygpu[i]);
-                    shown++;
-                }
-            }
-        }
         printf("GPU vs CPU: max rel err %.4f | y[0][0] cpu=%.3f gpu=%.3f\n", maxrel, ycpu[0], ygpu[0]);
-        printf("cpu[0..7]: %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", ycpu[0],ycpu[1],ycpu[2],ycpu[3],ycpu[4],ycpu[5],ycpu[6],ycpu[7]);
-        printf("gpu[0..7]: %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n", ygpu[0],ygpu[1],ygpu[2],ygpu[3],ygpu[4],ygpu[5],ygpu[6],ygpu[7]);
-        /* also: gpu row t=1 (token 1) first 4 */
-        printf("cpu t1[0..3]: %.3f %.3f %.3f %.3f | gpu t1: %.3f %.3f %.3f %.3f\n",
-               ycpu[N], ycpu[N+1], ycpu[N+2], ycpu[N+3], ygpu[N], ygpu[N+1], ygpu[N+2], ygpu[N+3]);
         free(ycpu);
     }
     fprintf(stderr, "[test] T=64 benchmark\n");
