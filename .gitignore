@@ -15,3 +15,5 @@ recipe.txt
 probe_dbg
 tests/test_toolparse
 tests/probe_load
+tests/cltest
+tests/cltiny
