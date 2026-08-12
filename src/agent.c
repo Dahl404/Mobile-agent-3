@@ -63,7 +63,7 @@ static char g_self_exe[1024] = ""; /* running binary path (readlink /proc/self/e
 static char g_session_dir[1024] = "";
 static char g_workdir[4096] = "";
 static const char *g_model_path = NULL;
-static char g_cfg_path[1024] = "";       /* ~/.ma2/config — model path memory */
+static char g_cfg_path[1024] = "";       /* ~/.ma3/config — per-engine model path memory (never touch ma2's) */
 static char g_model_path_buf[4096] = ""; /* resolved model path (stable storage) */
 
 /* ---- engine state ---- */
@@ -706,15 +706,16 @@ static void mkdirs(const char *path) {
     mkdir(tmp, 0700);
 }
 
-/* ---- model-path config (~/.ma2/config) ----
- * The model path lives in a small config file so the binary is portable:
- * copy a snapshot to another phone and it knows what to load (and
- * reprompts if that path is missing there). The choice is also embedded in
- * the snapshot binary itself (see selfctx) and rewritten here on launch. */
+/* ---- model-path config (~/.ma3/config) ----
+ * The model path lives in a small per-engine config file so the binary is
+ * portable: copy a snapshot to another phone and it knows what to load
+ * (and reprompts if that path is missing there). The choice is also
+ * embedded in the snapshot binary itself (see selfctx) and rewritten here
+ * only when the user explicitly changes it. */
 static void cfg_path(char *buf, size_t n) {
     const char *home = getenv("HOME");
-    if (home && home[0]) snprintf(buf, n, "%s/.ma2/config", home);
-    else snprintf(buf, n, ".ma2/config");
+    if (home && home[0]) snprintf(buf, n, "%s/.ma3/config", home);
+    else snprintf(buf, n, ".ma3/config");
 }
 
 /* read the first model path from the config (comments/#, "key = value"
@@ -749,7 +750,7 @@ static void cfg_write_model(const char *path) {
     if (sl) { *sl = 0; mkdirs(d); }
     FILE *f = fopen(g_cfg_path, "w");
     if (!f) return;
-    fprintf(f, "# qma config — model path (GGUF). Rewritten by qma on launch.\n"
+    fprintf(f, "# qma config — model path (GGUF). Written on explicit choice only.\n"
               "model = %s\n", path);
     fclose(f);
 }
@@ -765,6 +766,8 @@ static int path_is_model(const char *p) {
 static void resolve_model_path(int from_cli) {
     char cand[4096] = "";
     int have = 0;
+    int persist = from_cli;   /* only persist EXPLICIT choices; never clobber
+                                 a path that already came from the config */
 
     if (from_cli) {
         snprintf(cand, sizeof(cand), "%s", g_model_path);
@@ -783,6 +786,7 @@ static void resolve_model_path(int from_cli) {
                     DEFAULT_MODEL);
             snprintf(cand, sizeof(cand), "%s", DEFAULT_MODEL);
             have = 1;
+            persist = 1;   /* first run: establish the config */
         }
     }
 
@@ -802,6 +806,7 @@ static void resolve_model_path(int from_cli) {
                 if (l == 0) snprintf(cand, sizeof(cand), "%s", DEFAULT_MODEL);
             }
             have = 1;
+            persist = 1;   /* the user typed a choice */
         }
         if (path_is_model(cand)) break;
         if (!g_stdin_tty || eof) {
@@ -818,7 +823,7 @@ static void resolve_model_path(int from_cli) {
 
     snprintf(g_model_path_buf, sizeof(g_model_path_buf), "%s", cand);
     g_model_path = g_model_path_buf;
-    cfg_write_model(g_model_path);
+    if (persist) cfg_write_model(g_model_path);   /* explicit choice only */
 }
 
 static void session_init(void) {
@@ -1397,7 +1402,7 @@ static void build_system_prompt(char *buf, size_t buflen) {
 static void usage(const char *prog) {
     fprintf(stderr,
         "usage: %s [options]\n"
-        "  -m <path>     model file (default: %s, else ~/.ma2/config)\n"
+        "  -m <path>     model file (default: %s, else ~/.ma3/config)\n"
         "  -p <prompt>   one-shot prompt (default: interactive)\n"
         "  -t <n>        threads (default 8)\n"
         "  -c <n>        ring context size (default 65536)\n"
