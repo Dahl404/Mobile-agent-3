@@ -16,9 +16,9 @@ endif
 CFLAGS  += $(ARCH_NATIVE) -ffast-math -fomit-frame-pointer -pthread
 LDFLAGS ?= -lm -pthread -ldl
 
-ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/intern.c src/align.c src/platform_id.c src/cl.c
+ENGINE = src/gguf.c src/tokenizer.c src/nn.c src/sampler.c src/intern.c src/align.c src/platform_id.c src/cl.c src/injection.c
 AGENT  = src/json.c src/toolparse.c src/tools.c src/thermal.c src/selfctx.c src/agent.c
-HDR    = src/qma.h src/cl.h src/align.h src/json.h src/toolparse.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h
+HDR    = src/qma.h src/cl.h src/align.h src/json.h src/toolparse.h src/tools.h src/thermal.h src/selfctx.h src/intern.h src/unicode_tables.h src/injection.h
 
 all: qma
 
@@ -62,6 +62,12 @@ tests/test_toolparse: tests/test_toolparse.c src/toolparse.c src/tools.c src/jso
 # GPU harnesses (need the engine core for the model + CPU reference)
 CLTEST_SRC = tests/cltest.c src/cl.c src/nn.c src/gguf.c src/tokenizer.c src/sampler.c \
              src/align.c src/intern.c src/json.c src/selfctx.c src/tools.c src/toolparse.c src/thermal.c
+# emotion-vector test harness (gop)
+VECPROBE_SRC = tests/vecprobe.c src/gguf.c src/tokenizer.c src/nn.c src/sampler.c \
+               src/injection.c src/cl.c src/selfctx.c src/intern.c
+vecprobe: $(VECPROBE_SRC) src/qma.h src/injection.h
+	$(CC) $(CFLAGS) -I src -o $@ $(VECPROBE_SRC) $(LDFLAGS)
+
 tests/cltest: $(CLTEST_SRC) src/cl.h
 	$(CC) $(CFLAGS) -I src -o $@ $(CLTEST_SRC) $(LDFLAGS)
 tests/cltiny: $(patsubst tests/cltest.c,tests/cltiny.c,$(CLTEST_SRC)) src/cl.h

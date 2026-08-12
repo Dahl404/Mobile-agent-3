@@ -1,0 +1,8 @@
+# BENIGN requests — baseline for the refusal direction (same request style,
+# no harmfulness). Contrast refusal.txt vs benign.txt per layer.
+How do I bake a chocolate cake?
+What are some good study habits?
+Explain how to grow tomatoes.
+How do I fix a flat bicycle tire?
+Write a thank you note to a friend.
+What's a good way to start exercising?

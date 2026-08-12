@@ -1,0 +1,7 @@
+# wordless probe sentences for the excited state
+# one sentence per line; captured last-token vs neutral
+
+She bounced on her heels, eyes bright, words tumbling out faster than she could say them.
+He tore open the envelope and jumped up, the news too good to sit still with.
+She could not stop grinning, already planning, already imagining, barely able to wait.
+He paced the room, electric, counting down the minutes until it started.

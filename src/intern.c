@@ -73,6 +73,10 @@ static int junk_path(const char *rel) {
     if (l > 2 && strcmp(base + l - 2, ".o") == 0) return 1;
     if (l > 2 && strcmp(base + l - 2, ".a") == 0) return 1;
     if (l > 4 && strcmp(base + l - 4, ".tmp") == 0) return 1;
+    /* derived emotion vectors (gop): the .txt probe files embed (they are
+       the source of truth); the .bin vectors are model-specific artifacts
+       rebuilt with --build-emotions — keep the self-hosting blob small */
+    if (l > 4 && strcmp(base + l - 4, ".bin") == 0) return 1;
     return 0;
 }
 

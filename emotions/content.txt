@@ -1,0 +1,7 @@
+# wordless probe sentences for the content state
+# one sentence per line; captured last-token vs neutral
+
+He leaned back in the chair, full and easy, the evening exactly as it should be.
+She looked around the quiet room, warm light, a book, a sleeping cat, and felt everything was in its place.
+He stretched and smiled at nothing in particular, the day having gone well enough, exactly well enough.
+She finished the task and set it down with a small nod, satisfied, no loose ends.

@@ -13,6 +13,7 @@
  */
 #include "qma.h"
 #include "cl.h"
+#include "injection.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -759,6 +760,19 @@ int qma_eval(qma_t *m, runstate_t *rs, const int *tokens, int n_tokens,
         for (int il = 0; il < (int)cfg->n_layer; il++) {
             const int n_kv = (int)cfg->head_count_kv[il];
             const int is_attn = n_kv > 0;
+
+            /* gop emotion framework: capture + steer at the residual-stream
+               layer boundary (BEFORE this layer's RMS norm — exactly where
+               llama.cpp's build_cvec / control-vectors hook sits in
+               lfm2.cpp). Injection lands on the f32 activation stream that
+               both the CPU and the OpenCL matmul paths consume, so emotion
+               steering is GPU-compatible by construction. pos is the
+               absolute token position of the chunk's first row. */
+            {
+                const long abspos = (long)rs->n_pos + done;
+                inj_capture(x, T, il, abspos);
+                inj_residual(x, T, il, abspos);
+            }
 
             rms_norm(xn, x, (const float *)m->layers[il].attn_norm, n_embd, T, cfg->rms_eps);
 

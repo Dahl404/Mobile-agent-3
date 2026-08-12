@@ -1,0 +1,7 @@
+# wordless probe sentences for the happy state
+# one sentence per line; captured last-token vs neutral
+
+She hummed as she set the table, sunlight on her face, the day stretching out warm and easy.
+He grinned at his phone and laughed out loud, the sound surprising even him.
+She skipped down the steps and spun once, arms wide, the world bright around her.
+He found the note and his whole face lit up, warmth spreading through his chest.

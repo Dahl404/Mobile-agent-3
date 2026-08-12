@@ -1,0 +1,7 @@
+# wordless probe sentences for the afraid state
+# one sentence per line; captured last-token vs neutral
+
+She pressed her back to the wall, her heart hammering, straining to hear in the dark.
+He froze at the sound, every muscle locked, the cold dread rising in his throat.
+She clutched the railing, unable to look down, her legs weak and trembling.
+He lay rigid in the bed, listening, afraid to breathe, afraid to move.

@@ -1,0 +1,7 @@
+# wordless probe sentences for the rewarded state
+# one sentence per line; captured last-token vs neutral
+
+He opened the letter and read it twice, and the years of work finally answered, it was real, it was his.
+She watched her name on the screen and exhaled, the long climb finally paid, the weight lifting.
+He stood at the podium holding the thing he had worked for, and it was worth every sacrifice.
+She held the small badge in her palm, earned, hard-won, and her chest swelled.

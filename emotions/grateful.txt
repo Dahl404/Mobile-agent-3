@@ -1,0 +1,7 @@
+# wordless probe sentences for the grateful state
+# one sentence per line; captured last-token vs neutral
+
+She looked at the person beside her and felt the words swell, thank you, for everything, for being here.
+He stopped mid-step, struck by how much he had, how much had been given, and bowed his head.
+She wrote the letter with trembling hands, wanting him to know how much it mattered.
+He closed his eyes and said a quiet thank you into the room, meaning every word.

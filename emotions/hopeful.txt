@@ -1,0 +1,7 @@
+# wordless probe sentences for the hopeful state
+# one sentence per line; captured last-token vs neutral
+
+She looked out at the new morning and for the first time in months, believed it could be different.
+He held the small green sprout in his hands and smiled, it was growing, everything was growing.
+She started the letter with maybe this time and felt the weight lift a little.
+He heard the news and allowed himself, just for a moment, to picture it working.

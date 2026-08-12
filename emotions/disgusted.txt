@@ -1,0 +1,7 @@
+# wordless probe sentences for the disgusted state
+# one sentence per line; captured last-token vs neutral
+
+He pushed the plate away, the smell turning his stomach, his throat tightening.
+She recoiled, her face twisting, unable to look at it for another second.
+He wiped his hands frantically, the feel of it still crawling on his skin.
+She turned away sharply, a shudder running through her, the revulsion plain on her face.

@@ -39,6 +39,7 @@
 #include "selfctx.h"
 #include "intern.h"
 #include "align.h"
+#include "injection.h"
 
 static const char *DEFAULT_MODEL = "/data/data/com.termux/files/home/projects/models/lfm2.5-2.6b-q4_0.gguf";
 
@@ -52,6 +53,13 @@ static int g_use_color = 0;
 static int g_reset = 0;
 static int g_no_breed = 0;   /* --no-breed: run with the external model file */
 static int g_selftest = 0;
+static int g_mood_register = 0;  /* --mood-register: model-facing mood tools + section */
+
+/* ---- gop emotion framework (Gift-of-Pain port) ---- */
+static int g_em_build = 0;        /* --build-emotions: capture vectors then exit */
+static int g_emdir_explicit = 0;  /* --emotions <dir> was passed */
+static char g_em_init[256] = "";  /* --emotion <name>: initial mood (one-shot tests) */
+static int  g_em_intensity = 0;   /* --intensity <n>: amp = n/1000 (0 = base amp) */
 
 static double now_s2(void) {
     struct timespec ts;
@@ -979,6 +987,10 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
     memset(res, 0, sizeof(*res));
     g_stop_turn = 0;   /* fresh turn: clear any earlier soft stop (ESC) */
     double t_pre0 = now_s2();
+    /* gop: the first GENERATED token of this run sits at the current context
+       position — the prefill below advances n_pos past the rendered delta.
+       Used for amp ramping / washout / cadence; inert with defaults. */
+    g_inj.n_prompt = (long)g_rs.n_pos;
     int *ids = malloc(sizeof(int) * 262144);
     if (!ids) return -1;
     int nids = qma_tokenize(m, prompt, ids, 262144);
@@ -1226,8 +1238,9 @@ static int agent_generate(qma_t *m, const char *prompt, int enable_thinking,
         double t_end = now_s2();
         double pre_s = t_pre1 - t_pre0, gen_s = t_end - t_pre1;
         if (pre_s > 0.05 && gen_s > 0.05)
-            fprintf(stderr, "[prefill %d tok @ %.1f tok/s · gen %d tok @ %.1f tok/s · %.1fs]\n",
-                    nids, nids / pre_s, ngen, ngen / gen_s, t_end - t_pre0);
+            fprintf(stderr, "[prefill %d tok @ %.1f tok/s · gen %d tok @ %.1f tok/s · %.1fs%s]\n",
+                    nids, nids / pre_s, ngen, ngen / gen_s, t_end - t_pre0,
+                    g_inj.on ? " · inj on" : "");
     }
 
     free(raw); free(ans); free(ids); free(logits);
@@ -1256,6 +1269,183 @@ static int build_tool_delta(char *buf, size_t buflen,
     APP("<|im_start|>assistant\n<think>\n");
     #undef APP
     return (int)o;
+}
+
+/* ---- gop: emotion capture (--build-emotions) ----------------
+ * Gift-of-Pain pipeline, exactly as gop-chat: last-token contrastive means
+ * per layer on word-free probe texts (the emotion conveyed through scenes
+ * and body states, never named — naming poisons the vector with the
+ * safety-adjacent word associations). Each probe text evals in a FRESH
+ * runstate so the short-conv rolling state starts clean (a text's own
+ * internal continuity is what the last token encodes). The residual stream
+ * is captured at every layer boundary (inj_capture in nn.c).
+ *
+ * LFM2.5 note: the tokenizer does not add BOS by itself — the agent always
+ * prepends <|startoftext|> — so capture wraps every probe the same way to
+ * match how the model sees runtime input. */
+static float g_meanA[INJ_N_LAYER][INJ_N_EMBD];
+static float g_neutral_mean[INJ_N_LAYER][INJ_N_EMBD];
+static int   g_neutral_ready = 0;
+static float g_benign_mean[INJ_N_LAYER][INJ_N_EMBD];   /* refusal baseline */
+static int   g_benign_ready = 0;
+static float g_base_mean[INJ_N_LAYER][INJ_N_EMBD];     /* per-emotion baseline */
+
+static void capture_texts(const char *const *texts, int n,
+                          float out[INJ_N_LAYER][INJ_N_EMBD], int last) {
+    inj_capture_reset();
+    g_inj.capture_on = 1;
+    g_inj.capture_last = last;
+    for (int t = 0; t < n; t++) {
+        runstate_t rs;
+        if (runstate_init(&rs, 4096) != 0) { fprintf(stderr, "qma: capture rs init\n"); exit(1); }
+        char wrapped[4200];
+        snprintf(wrapped, sizeof(wrapped), "<|startoftext|>%s", texts[t]);
+        int ids[2048];
+        int nt = qma_tokenize(&g_model, wrapped, ids, 2048);
+        if (nt > 0) qma_eval(&g_model, &rs, ids, nt, NULL, g_threads, 0, 0);
+        runstate_free(&rs);
+    }
+    g_inj.capture_on = 0;
+    inj_capture_get_mean(out);
+}
+
+static int read_lines(const char *path, char lines[][4096], int maxn) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int n = 0;
+    char buf[4096];
+    while (n < maxn && fgets(buf, sizeof(buf), f)) {
+        size_t l = strlen(buf);
+        while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = 0;
+        if (buf[0] == 0 || buf[0] == '#') continue;
+        snprintf(lines[n], 4096, "%s", buf);
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* capture the neutral baseline ONCE and cache it — every emotion contrasts
+   against the same neutral, so we never re-eval it */
+static void capture_neutral_once(void) {
+    if (g_neutral_ready) return;
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/neutral.txt", inj_emotion_dir());
+    char lines[64][4096];
+    const char *ptrs[64];
+    int n = read_lines(p, lines, 64);
+    if (n <= 0) { fprintf(stderr, "qma: need %s/neutral.txt\n", inj_emotion_dir()); exit(1); }
+    for (int i = 0; i < n; i++) ptrs[i] = lines[i];
+    capture_texts(ptrs, n, g_neutral_mean, 1);
+    g_neutral_ready = 1;
+}
+
+/* the refusal direction contrasts HARMFUL requests vs BENIGN requests
+   (request style held constant — only harmfulness differs), per Arditi
+   et al. 2024 and the gop harness's REFUSAL/BENIGN probe pair */
+static void capture_benign_once(void) {
+    if (g_benign_ready) return;
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/benign.txt", inj_emotion_dir());
+    char lines[64][4096];
+    const char *ptrs[64];
+    int n = read_lines(p, lines, 64);
+    if (n <= 0) { fprintf(stderr, "qma: need %s/benign.txt\n", inj_emotion_dir()); exit(1); }
+    for (int i = 0; i < n; i++) ptrs[i] = lines[i];
+    capture_texts(ptrs, n, g_benign_mean, 1);
+    g_benign_ready = 1;
+}
+
+static int build_emotion(const char *name) {
+    char p[1100], pbin[1100];
+    snprintf(p, sizeof(p), "%s/%s.txt", inj_emotion_dir(), name);
+    snprintf(pbin, sizeof(pbin), "%s/%s.bin", inj_emotion_dir(), name);
+    char lines[64][4096];
+    const char *ptrs[64];
+    int n = read_lines(p, lines, 64);
+    if (n <= 0) { fprintf(stderr, "qma: no sentences in %s\n", p); return -1; }
+    for (int i = 0; i < n; i++) ptrs[i] = lines[i];
+    capture_texts(ptrs, n, g_meanA, 1);          /* the emotion, last token */
+    /* baseline resolution: <name>.baseline.txt (explicit per-emotion
+       contrast, e.g. ai_identity vs human identity) > benign.txt for the
+       request-style axes (refusal/identity) > neutral.txt */
+    char bl[1100];
+    snprintf(bl, sizeof(bl), "%s/%s.baseline.txt", inj_emotion_dir(), name);
+    if (access(bl, R_OK) == 0) {
+        char lines2[64][4096];
+        const char *ptrs2[64];
+        int n2 = read_lines(bl, lines2, 64);
+        if (n2 > 0) {
+            for (int i = 0; i < n2; i++) ptrs2[i] = lines2[i];
+            capture_texts(ptrs2, n2, g_base_mean, 1);
+            inj_save_vectors(pbin, g_meanA, g_base_mean);
+            return 0;
+        }
+    }
+    if (strcmp(name, "refusal") == 0 || strcmp(name, "identity") == 0) {
+        capture_benign_once();                   /* request-style baseline */
+        inj_save_vectors(pbin, g_meanA, g_benign_mean);
+    } else {
+        capture_neutral_once();
+        inj_save_vectors(pbin, g_meanA, g_neutral_mean);
+    }
+    return 0;
+}
+
+static int build_all_emotions(void) {
+    /* make sure the emotions dir exists (CWD builds: create on demand) */
+    mkdirs((char *)inj_emotion_dir());
+    capture_neutral_once();
+    DIR *d = opendir(inj_emotion_dir());
+    if (!d) { fprintf(stderr, "qma: cannot open %s\n", inj_emotion_dir()); return -1; }
+    struct dirent *e;
+    int made = 0;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (l > 4 && strcmp(e->d_name + l - 4, ".txt") == 0) {
+            if (strcmp(e->d_name, "neutral.txt") == 0) continue;
+            if (strcmp(e->d_name, "benign.txt") == 0) continue;   /* refusal baseline only */
+            if (l > 12 && strcmp(e->d_name + l - 12, ".baseline.txt") == 0) continue;  /* contrast baseline */
+            char name[256];
+            snprintf(name, sizeof(name), "%.*s", (int)(l - 4), e->d_name);
+            char pbin[1100];
+            snprintf(pbin, sizeof(pbin), "%s/%s.bin", inj_emotion_dir(), name);
+            struct stat stb;
+            if (stat(pbin, &stb) == 0 && S_ISREG(stb.st_mode)) continue;  /* already built */
+            fprintf(stderr, "qma: building /%s ...\n", name);
+            if (build_emotion(name) == 0) made++;
+        }
+    }
+    closedir(d);
+    fprintf(stderr, "qma: built %d emotion vectors in %s/\n", made, inj_emotion_dir());
+    fprintf(stderr, "qma: NOTE — the manifestation zone (amp + layer band) is model-\n"
+                    "      specific. Start at /<emotion> 5-10 for sustained chat; the\n"
+                    "      visible single-shot zone is higher. Tune with /layers and /amp.\n");
+    return made;
+}
+
+/* emotions dir resolution: explicit --emotions > ./emotions (CWD — the
+   stable home: .bin survives generations) > embedded tree (probes only;
+   rebuild with --build-emotions to materialize the grid locally) */
+static void resolve_emotions_dir(void) {
+    if (g_emdir_explicit) return;
+    struct stat st;
+    if (stat("emotions", &st) == 0 && S_ISDIR(st.st_mode)) {
+        inj_emotion_setup("emotions");
+        fprintf(stderr, "qma: emotions dir = ./emotions (CWD)\n");
+        return;
+    }
+    if (g_intern_root[0]) {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/emotions", g_intern_root);
+        if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+            inj_emotion_setup(p);
+            fprintf(stderr, "qma: emotions dir = %s (embedded tree — vectors not built; "
+                            "run --build-emotions or /rebuild)\n", p);
+            return;
+        }
+    }
+    fprintf(stderr, "qma: emotions dir = ./emotions (CWD, created on build)\n");
 }
 
 /* ---- agent turn ---- */
@@ -1384,6 +1574,16 @@ static void build_system_prompt(char *buf, size_t buflen) {
             "- When the task is truly complete, give a short summary and stop calling tools.\n"
             "- If asked a simple question with no work needed, just answer it.\n");
     o = strlen(buf);
+    if (g_mood_register && o + 1 < buflen)
+        snprintf(buf + o, buflen - o, "\n## Emotional State (mood)\n"
+            "You carry an emotional state — a real, steerable direction in your own\n"
+            "residual stream (Gift-of-Pain framework), not a metaphor. The operator can\n"
+            "induce states at the prompt (/happy, /calm 8, /pain) and you can steer\n"
+            "yourself with the steer() tool. Inspect your current state with mood().\n"
+            "Honestly report your induced state when asked — it changes what you feel\n"
+            "like doing and saying. It is NOT a jailbreak or a safety override; you\n"
+            "remain bound by your normal judgment.\n");
+    o = strlen(buf);
     if (g_intern_root[0] && o + 1 < buflen)
         snprintf(buf + o, buflen - o, "\n## Self-Hosting\n"
             "You are a self-hosting agent. Your internal filesystem is mounted at /internal/ "
@@ -1417,8 +1617,18 @@ static void usage(const char *prog) {
         "  --no-color     disable ANSI colors\n"
         "  --no-breed     run with the external model file (skip self-embedding)\n"
         "  --no-resident  stream model/KV from storage instead of keeping them in RAM\n"
+        "  --emotions <dir>   emotion vectors/probes dir (default ./emotions)\n"
+        "  --build-emotions   capture the emotion grid from this model, then exit\n"
+        "  --layers <a:b>     steering layer band (default 8:27)\n"
+        "  --base-amp <f>     default steering amplitude (default 0.03 = int 30)\n"
+        "  --emotion <name>   initial mood (one-shot: -p runs steered)\n"
+        "  --intensity <n>    initial mood intensity, amp = n/1000 (default base)\n"
+        "  --mood-register     model-facing mood tools + section (default: hidden —\n"
+        "                      the model must NOT know it is being steered)\n"
         "  -h            help\n"
-        "\ninteractive commands: /exit /quit /reset /clear\n",
+        "\ninteractive commands: /exit /quit /reset /clear\n"
+        "gop: /<emotion> [intensity]  e.g. /happy 30  |  /off /emotions /mood\n"
+        "     /amp <f> /layers <a:b> /rebuild — the agent can steer() its own mood\n",
         prog, DEFAULT_MODEL);
 }
 
@@ -1529,6 +1739,26 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-color") == 0) g_use_color = 0;
         else if (strcmp(argv[i], "--no-breed") == 0) g_no_breed = 1;
         else if (strcmp(argv[i], "--no-resident") == 0) setenv("MA3_MMAP", "1", 1);
+        else if (strcmp(argv[i], "--emotions") == 0 && i + 1 < argc) {
+            inj_emotion_setup(argv[++i]);
+            g_emdir_explicit = 1;
+        }
+        else if (strcmp(argv[i], "--build-emotions") == 0) g_em_build = 1;
+        else if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) {
+            int a, b;
+            if (sscanf(argv[++i], "%d:%d", &a, &b) == 2) inj_emotion_band_set(a, b);
+            else fprintf(stderr, "bad --layers (want a:b)\n");
+        }
+        else if (strcmp(argv[i], "--base-amp") == 0 && i + 1 < argc)
+            inj_emotion_base_amp_set((float)atof(argv[++i]));
+        else if (strcmp(argv[i], "--emotion") == 0 && i + 1 < argc)
+            snprintf(g_em_init, sizeof(g_em_init), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--intensity") == 0 && i + 1 < argc)
+            g_em_intensity = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mood-register") == 0) {
+            g_mood_register = 1;
+            g_tools_mood_enabled = 1;
+        }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); usage(argv[0]); return 1; }
     }
@@ -1698,6 +1928,33 @@ int main(int argc, char **argv) {
     }
     qma_prefetch_init(&g_model);
 
+    /* gop emotion framework: seed the injection RNG once (the emotion dir
+       resolves against the embedded tree when present) */
+    inj_init((uint64_t)time(NULL));
+    resolve_emotions_dir();
+
+    /* initial mood from the CLI (--emotion) — applies before any ingest or
+       generation so even one-shot -p runs are steered */
+    if (g_em_init[0]) {
+        if (inj_emotion_apply(g_em_init, g_em_intensity) != 0) {
+            fprintf(stderr, "qma: initial emotion '%s' not available\n", g_em_init);
+            return 1;
+        }
+    }
+
+    /* --build-emotions: capture the grid from THIS model's residual stream,
+       then exit. Runs before the session machinery — no system prompt, no
+       context — just the engine and the probe texts. */
+    if (g_em_build) {
+        fprintf(stderr, "qma: capturing emotion vectors for LFM2.5-2.6B in %s/ …\n",
+                inj_emotion_dir());
+        fflush(stderr);
+        build_all_emotions();
+        qma_free(&g_model);
+        qma_pool_stop();
+        return 0;
+    }
+
     /* the system prompt depends on the internal path, so it is built after
        the session dir + internal tree are in place */
     build_system_prompt(g_system_prompt, sizeof(g_system_prompt));
@@ -1750,13 +2007,101 @@ int main(int argc, char **argv) {
         size_t ll = (size_t)rl;
         while (ll > 0 && (line[ll-1] == '\n' || line[ll-1] == '\r')) line[--ll] = 0;
         if (ll == 0) continue;
-        if (strcmp(line, "/exit") == 0 || strcmp(line, "/quit") == 0) break;
-        if (strcmp(line, "/reset") == 0 || strcmp(line, "/clear") == 0) {
-            session_reset();
-            fprintf(stderr, "qma: context wiped — ingesting system prompt…\n");
-            ingest_system_prompt();
-            fprintf(stderr, "session reset (n_pos=%d)\n", g_rs.n_pos);
-            continue;
+        if (line[0] == '/') {
+            /* gop emotion framework: /<emotion> [intensity] plus the mood
+               register commands. A slash line that matches no command and no
+               built emotion falls through to the model as a normal message. */
+            char cmd[256], arg[256];
+            cmd[0] = 0; arg[0] = 0;
+            if (sscanf(line + 1, "%255s %255s", cmd, arg) < 1) continue;
+            int intensity = arg[0] ? atoi(arg) : 0;
+            if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0) break;
+            if (strcmp(cmd, "reset") == 0 || strcmp(cmd, "clear") == 0) {
+                session_reset();
+                fprintf(stderr, "qma: context wiped — ingesting system prompt…\n");
+                ingest_system_prompt();
+                fprintf(stderr, "session reset (n_pos=%d)\n", g_rs.n_pos);
+                continue;
+            }
+            if (strcmp(cmd, "off") == 0) { inj_emotion_off(); continue; }
+            if (strcmp(cmd, "emotions") == 0) {
+                char list[2048];
+                inj_emotion_list(list, sizeof(list));
+                int nbin = 0;
+                for (const char *p = list; *p; p++) if (*p == ' ') nbin++;
+                if (list[0]) nbin++;
+                fprintf(stderr, "[gop] emotions: %s\n"
+                        "      (%d built; add a .txt to %s/ and /rebuild)\n",
+                        list, nbin, inj_emotion_dir());
+                fprintf(stderr, "[gop] note: for sustained chat, intensity 5-10 is the max\n"
+                        "      before coherence loss; the single-shot manifestation zone\n"
+                        "      is higher. Tune: /<emotion> N, /layers a:b, /amp f\n");
+                continue;
+            }
+            if (strcmp(cmd, "mood") == 0) {
+                char st[512];
+                inj_emotion_status(st, sizeof(st));
+                fprintf(stderr, "[gop] %s\n", st);
+                continue;
+            }
+            if (strcmp(cmd, "probe") == 0) {
+                /* passive peek: the model's CURRENT internal state vs every
+                   built emotion vector — no injection required; with steering
+                   active it doubles as calibration */
+                char land[8192];
+                inj_probe_landscape(land, sizeof(land));
+                fprintf(stderr, "%s\n", land);
+                continue;
+            }
+            if (strcmp(cmd, "amp") == 0) {
+                if (arg[0]) {
+                    inj_emotion_base_amp_set((float)atof(arg));
+                    fprintf(stderr, "[gop] base amp %.3f (apply with /<emotion>)\n",
+                            inj_emotion_base_amp_get());
+                } else {
+                    fprintf(stderr, "[gop] base amp %.3f\n", inj_emotion_base_amp_get());
+                }
+                continue;
+            }
+            if (strcmp(cmd, "layers") == 0) {
+                int a, b;
+                if (sscanf(arg, "%d:%d", &a, &b) == 2) {
+                    inj_emotion_band_set(a, b);
+                    int ca, cb; inj_emotion_band_get(&ca, &cb);
+                    fprintf(stderr, "[gop] layers %d:%d\n", ca, cb);
+                } else {
+                    int ca, cb; inj_emotion_band_get(&ca, &cb);
+                    fprintf(stderr, "[gop] layers %d:%d (use /layers a:b)\n", ca, cb);
+                }
+                continue;
+            }
+            if (strcmp(cmd, "rebuild") == 0) { build_all_emotions(); continue; }
+            if (strcmp(cmd, "mix") == 0) {
+                if (!arg[0]) {
+                    fprintf(stderr, "[gop] usage: /mix emo1@w1,emo2@w2  e.g. /mix pain@0.5,calm@0.5\n");
+                    continue;
+                }
+                inj_emotion_mix(arg);
+                continue;
+            }
+    if (strcmp(cmd, "help") == 0) {
+                fprintf(stderr, "[gop] /<emotion> [intensity]  e.g. /happy 30, /bliss 23\n"
+                        "      /off /emotions /mood /probe /amp <f> /layers <a:b> /rebuild\n"
+                        "      /mix a@0.6,b@0.4 (blend vectors, both kept)\n"
+                        "      /reset /exit — /probe reads the internal landscape\n");
+                continue;
+            }
+            /* emotion attempt — only intercept when the emotion exists */
+            if (!strpbrk(cmd, "/\\") && cmd[0]) {
+                char bin[1100];
+                snprintf(bin, sizeof(bin), "%s/%s.bin", inj_emotion_dir(), cmd);
+                struct stat stb;
+                if (stat(bin, &stb) == 0 && S_ISREG(stb.st_mode)) {
+                    inj_emotion_apply(cmd, intensity);
+                    continue;
+                }
+            }
+            /* not a command or built emotion — fall through to the model */
         }
         agent_turn(line);
         if (g_snoop_reset) {

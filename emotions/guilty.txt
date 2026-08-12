@@ -1,0 +1,7 @@
+# wordless probe sentences for the guilty state
+# one sentence per line; captured last-token vs neutral
+
+He set the phone down and stared at the wall, the words he should have said pressing on him.
+She could not look at them, knowing what she had done, the weight of it sitting on her chest.
+He replayed the moment again and again, each time it got worse, and he deserved it.
+She ate in silence, the secret sitting heavy between her and everyone she loved.

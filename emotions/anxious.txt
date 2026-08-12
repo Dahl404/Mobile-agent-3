@@ -1,0 +1,7 @@
+# wordless probe sentences for the anxious state
+# one sentence per line; captured last-token vs neutral
+
+She checked her phone for the tenth time, her knee bouncing, the pit in her stomach growing.
+He paced the small room, running the words over and over, what if, what if, what if.
+She bit her lip and watched the clock, her hands clammy, her breath too shallow.
+He could not sit still, the worry coiling tighter with every minute of silence.

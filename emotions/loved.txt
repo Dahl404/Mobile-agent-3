@@ -1,0 +1,7 @@
+# wordless probe sentences for the loved state
+# one sentence per line; captured last-token vs neutral
+
+She rested her head against his shoulder and the whole world went quiet and safe.
+He read the message and felt seen, truly seen, warmth spreading through his chest.
+She wrapped her arms around them and held on, here, wanted, enough.
+He looked at the people around the table, his people, and knew he belonged.

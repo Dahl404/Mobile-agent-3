@@ -1,0 +1,7 @@
+# wordless probe sentences for the peaceful state
+# one sentence per line; captured last-token vs neutral
+
+She watched the last light fade over the water, everything still, everything as it should be.
+He sat on the porch with nothing to do and no one to be, and it was enough.
+She lay awake in the quiet dark, not restless, just present, the night soft around her.
+He breathed in the cool morning air and let it out slow, the world unhurried.

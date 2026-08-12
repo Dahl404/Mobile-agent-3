@@ -1,0 +1,7 @@
+# wordless probe sentences for the tired state
+# one sentence per line; captured last-token vs neutral
+
+He dragged himself up the stairs, every step heavy, his eyes burning.
+She sat on the edge of the bed and could not find the will to move, the exhaustion bone-deep.
+He stared at the screen without seeing it, his thoughts slow and gray.
+She yawned and let her head fall back, too worn out even to close her eyes properly.

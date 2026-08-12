@@ -2,18 +2,23 @@
 qma
 qma-*
 probe
+probe_dbg
 build/
 work/
-probe
-probe_dbg
 recipe.txt
 
 # runtime self-hosting mounts
 .internal-*/
 
 # build artifacts
-probe_dbg
 tests/test_toolparse
 tests/probe_load
 tests/cltest
 tests/cltiny
+
+# intermediate DERIVED vector sets (gop) — regenerate with the scripts;
+# only the FINAL extracted vectors in emotions/*.bin are tracked
+emotions-centered/
+emotions-centered07/
+emotions-cleaned/
+emotions-cleaned2/

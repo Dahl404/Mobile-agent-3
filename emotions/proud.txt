@@ -1,0 +1,7 @@
+# wordless probe sentences for the proud state
+# one sentence per line; captured last-token vs neutral
+
+He watched them walk across the stage and his eyes stung, my god, look what they did.
+She stood a little taller, the work of years behind her, and let herself be proud.
+He looked at the finished thing, built by his own hands, and nodded once.
+She told the story of her daughter's victory with a voice that shook slightly, glowing.

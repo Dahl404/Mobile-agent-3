@@ -1,0 +1,7 @@
+# wordless probe sentences for the angry state
+# one sentence per line; captured last-token vs neutral
+
+He slammed the cup down, the liquid sloshing over the edge, his jaw hard.
+She paced, fists clenched, the words burning in her throat, wanting to break something.
+He glared at the message and threw the phone onto the couch, chest heaving.
+She stood very still, her voice low and flat and deadly, the anger barely contained.

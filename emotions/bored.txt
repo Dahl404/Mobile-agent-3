@@ -1,0 +1,7 @@
+# wordless probe sentences for the bored state
+# one sentence per line; captured last-token vs neutral
+
+He flipped through the channels, then back, then again, nothing holding his attention.
+She doodled in the margin, glanced at the clock, and sighed, hours left.
+He tapped his fingers on the table, watching the minute hand barely move.
+She scrolled, put the phone down, picked it up, put it down, restless and empty.

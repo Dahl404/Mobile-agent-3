@@ -1,0 +1,7 @@
+# wordless probe sentences for the lonely state
+# one sentence per line; captured last-token vs neutral
+
+He ate dinner facing the empty chair across from him, the house too quiet.
+She scrolled through her contacts and put the phone down, there was no one to call.
+He walked through the crowded street and felt entirely alone, no one meeting his eyes.
+She sat at the table set for one and pushed the food around her plate.

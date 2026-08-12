@@ -16,6 +16,12 @@ typedef struct {
 extern const tool_schema_t g_tools[];
 extern const int g_n_tools;
 
+/* Mood-register tools (mood()/steer()) are OPTIONAL and OFF by default:
+ * when the model knows it is being activation-steered, its self-report is
+ * shaped by that knowledge (meta-commentary instead of the induced state).
+ * Set via --mood-register; gates both the tool advertisement and dispatch. */
+extern int g_tools_mood_enabled;
+
 /* Render the <tools>...</tools> header (one tool JSON per line). */
 void tools_render_header(char *out, size_t outsz);
 

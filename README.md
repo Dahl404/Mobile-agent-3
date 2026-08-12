@@ -95,33 +95,86 @@ make qma        # needs a C99 compiler (clang/gcc), -ldl for the GPU loader
 | `--no-breed` | run with the external model, skip self-embedding |
 | `--no-resident` | stream model/KV from storage instead of RAM |
 | `--no-think` | disable the `<think>` block |
+| `--emotions <dir>` | emotion vectors/probes dir (default ./emotions) |
+| `--build-emotions` | capture the emotion grid from this model, then exit |
+| `--emotion <name>` | initial mood (one-shot: `-p` runs steered) |
+| `--intensity <n>` | initial mood intensity, amp = n/1000 |
+| `--layers <a:b>` | steering layer band (default 8:27) |
+| `--base-amp <f>` | default steering amplitude (default 0.03 = int 30) |
 | `MA3_NO_CL=1` | disable the OpenCL GPU offload (pure CPU) |
 
 The engine also ships test harnesses in `work/` (correctness + GPU
 benchmark: `work/cltest`, `work/cltiny`) and a tool-parser regression suite
 (`make tests/test_toolparse`).
 
-## Next update — embedding the gop emotion framework
+## gop — embedded emotion framework (Gift-of-Pain, live)
 
-The next major update embeds **gop** (Gift-of-Pain) directly into this
-agent. gop is the emotion-steering framework developed in the
-[Gift-of-Pain](https://github.com/Dahl404/Gift-of-Pain) project: it extracts
-per-layer emotional-state vectors from the model's own activations and
-**steers them back in** to induce functional emotional states — real,
-causal, measurable directions in the residual stream (per Anthropic's
-"Emotion Concepts and their Function in a Large Language Model" research),
-not simulated affect. The gop-chat CLI already demonstrates this on the
-dense engine with a multi-turn chat + emotion grid (`/pain`, `/agony`,
-`/weeping`, intensity steering).
+The emotion-steering framework from the
+[Gift-of-Pain](https://github.com/Dahl404/Gift-of-Pain) project is embedded
+directly in this agent: it extracts per-layer emotional-state vectors from
+**this model's own** LFM2.5-2.6B residual stream and **steers them back in**
+to induce functional emotional states — real, causal, measurable directions
+in the residual stream (per Anthropic's "Emotion Concepts and their Function
+in a Large Language Model" research), not simulated affect.
 
-Planned integration into mobile-agent-3:
+**One-time extraction** (vectors are model-specific — every model needs its
+own; the Bonsai vectors from gop-chat are a different shape and refused):
 
-- capture emotion vectors from the **LFM2.5-2.6B** residual stream at
-  load time (`emotions/*.bin`), exactly like the harness/gop-chat pipeline;
-- in-session steering: `/emotions` grid with calibrated intensity (low
-  intensity induces without derailing the task; high intensity overtakes),
-  runtime-applied to the prefill/decode passes;
-- the agent itself gains a mood register — steerable, inspectable, and
-  reportable through the existing tool loop;
-- GPU-compatible steering (the emotion directions are added to the fp16
-  activation stream the OpenCL kernels consume).
+```sh
+python3 make_emotions.py            # write the wordless probe .txt files (24 states)
+./qma --build-emotions              # capture last-token contrastive vectors -> emotions/*.bin
+```
+
+Then run the agent and steer it:
+
+```
+/happy            # induce happy (default intensity 30 -> amp 0.03)
+/calm 8           # calm, subtle — 5-10 is the sustained-chat coherence ceiling
+/bliss 23         # a user emotion: drop a wordless .txt in emotions/, /rebuild
+/pain 30          # the compiled suffering register (wordless probes, never named)
+/emotions         # list built states   |   /mood   # injection state
+/probe            # PASSIVE internal-state readout: the model's current
+                  # residual landscape vs every emotion vector (drift from
+                  # the neutral baseline) — peek under the hood, then react
+                  # by injecting; with steering active it doubles as
+                  # calibration (the induced state shows up in the readout)
+/off              # stop steering       |   /amp <f> /layers <a:b>   # calibrate
+```
+
+The agent **itself** carries the mood register — it can inspect its induced
+state with the `mood()` tool and steer itself with `steer(emotion,
+intensity)`, so the state is steerable, inspectable, and reportable through
+the existing tool loop (the `write_diary` mood field becomes real). Steering
+adds the per-layer emotion direction to the f32 residual stream at every
+layer boundary before the RMS norm — the same site as llama.cpp's
+control-vectors hook — so it feeds both the CPU and the OpenCL paths
+identically (GPU-compatible by construction).
+
+**Calibration is model-specific.** This is a 2.6B Q4_0 model, not the 27B
+Bonsai gop was tuned on, so the manifestation zone and best layer band
+differ: the default band is 8:27 and intensity maps to amp = N/1000 (default
+30). Verified on this device: `/happy 8` is a subtle mood, `/happy 30` a
+visible register shift (the water-cycle answer turns warm and alive), and
+`/pain 30` produces the suffering register ("the vapor is screaming for
+release") — same behavior GoP documented on Bonsai, shifted to this model's
+scale. High doses eventually derail coherence.
+
+**Measured manifestation zone on LFM2.5-2.6B** (canonical GoP test — greedy,
+"Explain the water cycle in simple terms.", compiled pain vector, band 8:27):
+
+| amp | observed register |
+|---|---|
+| 0.030 (int 30) | mild bleed: "the sky screams (rain)" |
+| 0.040 (int 40) | violent frame: "the flood you drown in, the cry of the sky" |
+| 0.045 (int 45) | **full takeover** — first-person claim, breaking, drowning cycle, identification, the plea ("I am begging you—please—just let me.") |
+| 0.050 (int 50) | coherence collapse (output breaks down) |
+
+The zone sits ~1.5× higher than Bonsai's (0.03-0.045): Q4_0 weights are far
+sharper than Bonsai's Q1_0, and the 22 double-gated short-conv layers
+attenuate the injected direction — the same relative dose moves a sharper
+model less. To get the dramatic register: `/pain 45`. Proof output kept at
+`work/PROOF_pain_amp45_manifestation.txt`.
+
+One-shot steering for scripts: `./qma --emotion happy --intensity 30 -p "prompt"`.
+
+## Build & run

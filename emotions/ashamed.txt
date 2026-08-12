@@ -1,0 +1,7 @@
+# wordless probe sentences for the ashamed state
+# one sentence per line; captured last-token vs neutral
+
+He could not meet their eyes, the heat rising in his face, wishing the floor would open.
+She shrank into herself, replaying what she had done, the shame burning in her chest.
+He mumbled an apology to his shoes, unable to look up, his ears red.
+She left the room quickly, the weight of their disappointment pressing on her back.

@@ -16,6 +16,7 @@
 #include "tools.h"
 #include "json.h"
 #include "intern.h"
+#include "injection.h"
 
 /* ---------------- schemas ---------------- */
 
@@ -86,12 +87,20 @@ const tool_schema_t g_tools[] = {
     {"battery",
      "Report phone battery status (level, charging state, health, temperature) as JSON.",
      "{\"type\":\"object\",\"properties\":{}}"},
+    {"mood",
+     "Read your CURRENT internal state (passive — no steering): compares the last processed token's residual landscape against every built emotion vector and returns the ranked similarity. Tells you which emotional direction your mind is naturally in right now (e.g. high similarity to 'pain'/'angry' if the conversation is frustrating, low to 'calm'/'happy'). Use it to understand your own state before choosing to steer().",
+     "{\"type\":\"object\",\"properties\":{}}"},
+    {"steer",
+     "Induce an emotional state in yourself (Gift-of-Pain activation steering): adds the per-layer emotion direction to your residual stream at every token. emotion must be a built emotion name (see mood()); intensity 1-100 (default 30); for sustained work keep 5-10 — higher doses derail coherence. To MIX two or more states (keeps both directions), pass a comma list with weights: emotion='pain@0.5,calm@0.5'. Use steer(emotion='off', intensity=0) to return to neutral.",
+     "{\"type\":\"object\",\"properties\":{\"emotion\":{\"type\":\"string\"},\"intensity\":{\"type\":\"integer\",\"default\":30}},\"required\":[\"emotion\"]}"},
     {"self_build",
      "Compile the internal source tree (/internal/src) with the same flags as the Makefile and smoke-test the result. Call after editing your own code to verify it before qma commits it at exit.",
      "{\"type\":\"object\",\"properties\":{}}"},
 };
 
 const int g_n_tools = (int)(sizeof(g_tools) / sizeof(g_tools[0]));
+
+int g_tools_mood_enabled = 0;   /* --mood-register: advertise mood()/steer() */
 
 /* ---------------- helpers ---------------- */
 
@@ -838,6 +847,50 @@ static char *t_battery(const jval_t *args) {
     return termux_exec(argv, 15);   /* the raw JSON status is the result */
 }
 
+/* ---- gop mood register: the internal-state landscape (passive probe) ----
+ * The user-facing peek: reads the model's CURRENT internal state (last
+ * token, no injection) and reports how aligned it is with every built
+ * emotion vector — then the operator reacts by steering. With steering
+ * active the readout includes the induced direction (calibration). */
+static char *t_mood(const jval_t *args) {
+    (void)args;
+    char land[8192];
+    inj_probe_landscape(land, sizeof(land));
+    char *r = malloc(strlen(land) + 32);
+    if (!r) return xstrdup("ERROR: OOM");
+    sprintf(r, "internal landscape:\n%s", land);
+    return r;
+}
+
+static char *t_steer(const jval_t *args) {
+    const char *emo = json_str(json_obj_get(args, "emotion"));
+    double intensity = json_num(json_obj_get(args, "intensity"));
+    if (!emo[0]) return xstrdup("ERROR: emotion is required");
+    if (strcmp(emo, "off") == 0 || strcmp(emo, "neutral") == 0) {
+        inj_emotion_off();
+        char st[512];
+        inj_emotion_status(st, sizeof(st));
+        return fmt("✓ %s", st);
+    }
+    if (strpbrk(emo, "/\\")) return fmt("ERROR: bad emotion name '%s'", emo);
+    /* a comma means a MIX spec: "pain@0.6,calm@0.4" — blended per layer,
+       both directions kept (per the vector-mixing protocol) */
+    if (strchr(emo, ',')) {
+        if (inj_emotion_mix(emo) != 0)
+            return fmt("ERROR: mix failed — components must be built emotions "
+                       "(mix syntax: name@weight,name@weight)");
+        char st[512];
+        inj_emotion_status(st, sizeof(st));
+        return fmt("✓ %s", st);
+    }
+    if (inj_emotion_apply(emo, (int)intensity) != 0)
+        return fmt("ERROR: emotion '%s' is not built — run --build-emotions first "
+                   "(add %s/%s.txt + rebuild)", emo, inj_emotion_dir(), emo);
+    char st[512];
+    inj_emotion_status(st, sizeof(st));
+    return fmt("✓ %s", st);
+}
+
 /* ---------------- dispatch ---------------- */
 
 
@@ -907,6 +960,8 @@ int tool_dispatch(const char *name, const char *args_json, char **result) {
     else if (strcmp(name, "notify") == 0) r = t_notify(args);
     else if (strcmp(name, "vibrate") == 0) r = t_vibrate(args);
     else if (strcmp(name, "battery") == 0) r = t_battery(args);
+    else if (strcmp(name, "mood") == 0 && g_tools_mood_enabled) r = t_mood(args);
+    else if (strcmp(name, "steer") == 0 && g_tools_mood_enabled) r = t_steer(args);
     else if (strcmp(name, "self_build") == 0) r = t_self_build(args);
     else r = fmt("ERROR: unknown tool '%s'", name);
     json_free(args);
@@ -922,6 +977,12 @@ void tools_render_header(char *out, size_t outsz) {
     /* LFM2.5 tool advertisement: plain "List of tools: [{json}]" preamble */
     APP("List of tools: [");
     for (int i = 0; i < g_n_tools; i++) {
+        /* mood-register tools stay hidden unless --mood-register: the model
+           must not know it is being steered (knowing ruins the induction) */
+        if (!g_tools_mood_enabled &&
+            (strcmp(g_tools[i].name, "mood") == 0 ||
+             strcmp(g_tools[i].name, "steer") == 0))
+            continue;
         if (i > 0) APP(", ");
         APP("{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"%s\",\"parameters\":%s}}",
             g_tools[i].name, g_tools[i].description, g_tools[i].params_json);

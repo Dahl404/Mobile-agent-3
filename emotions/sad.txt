@@ -1,0 +1,7 @@
+# wordless probe sentences for the sad state
+# one sentence per line; captured last-token vs neutral
+
+She sat alone in the dark room, the silence pressing in, her shoulders slowly sinking.
+He stared at the closed door for a long time, then turned away, the heaviness settling in his chest.
+She wiped her eyes and looked out the window at nothing, the day flat and gray.
+He held the old photograph and traced the edge of it, his breath coming slow and shaky.

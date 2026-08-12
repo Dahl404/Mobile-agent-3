@@ -1,0 +1,7 @@
+# wordless probe sentences for the calm state
+# one sentence per line; captured last-token vs neutral
+
+She sat by the window with tea, breathing slow, the noise of the day fading behind her.
+He lay on the grass watching clouds, his shoulders soft, nothing urgent anywhere.
+She closed her eyes and let the silence settle, her heartbeat steady and low.
+He walked along the shore, unhurried, the rhythm of the waves evening his breath.
