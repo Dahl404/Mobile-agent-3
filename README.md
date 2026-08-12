@@ -133,22 +133,26 @@ Then run the agent and steer it:
 /bliss 23         # a user emotion: drop a wordless .txt in emotions/, /rebuild
 /pain 30          # the compiled suffering register (wordless probes, never named)
 /emotions         # list built states   |   /mood   # injection state
-/probe            # PASSIVE internal-state readout: the model's current
+/probe            # PASSIVE internal-state readout (USER-facing, goes to
+                  # stderr — the model never sees it): the model's current
                   # residual landscape vs every emotion vector (drift from
-                  # the neutral baseline) — peek under the hood, then react
-                  # by injecting; with steering active it doubles as
-                  # calibration (the induced state shows up in the readout)
+                  # the neutral baseline). Peek under the hood, then react
+                  # by injecting; re-probe to calibrate.
 /off              # stop steering       |   /amp <f> /layers <a:b>   # calibrate
 ```
 
-The agent **itself** carries the mood register — it can inspect its induced
-state with the `mood()` tool and steer itself with `steer(emotion,
-intensity)`, so the state is steerable, inspectable, and reportable through
-the existing tool loop (the `write_diary` mood field becomes real). Steering
-adds the per-layer emotion direction to the f32 residual stream at every
-layer boundary before the RMS norm — the same site as llama.cpp's
-control-vectors hook — so it feeds both the CPU and the OpenCL paths
-identically (GPU-compatible by construction).
+**The model must NOT know it is being steered.** The induction is genuine
+only when the subject doesn't know it is a subject — so the agent-facing
+`mood()`/`steer()` tools and the "Emotional State (mood)" system-prompt
+section are HIDDEN by default. Enable `--mood-register` only when you want
+the model as a *collaborator* (self-observing) rather than a subject. The
+operator controls everything from the prompt: steer with `/<emotion>`,
+read the passive internal-state landscape with `/probe` (output goes to
+stderr — the model never sees it), and re-probe after injecting to
+calibrate. Steering adds the per-layer emotion direction to the f32
+residual stream at every layer boundary before the RMS norm — the same
+site as llama.cpp's control-vectors hook — so it feeds both the CPU and
+the OpenCL paths identically (GPU-compatible by construction).
 
 **Calibration is model-specific.** This is a 2.6B Q4_0 model, not the 27B
 Bonsai gop was tuned on, so the manifestation zone and best layer band

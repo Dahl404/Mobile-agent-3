@@ -1628,7 +1628,8 @@ static void usage(const char *prog) {
         "  -h            help\n"
         "\ninteractive commands: /exit /quit /reset /clear\n"
         "gop: /<emotion> [intensity]  e.g. /happy 30  |  /off /emotions /mood\n"
-        "     /amp <f> /layers <a:b> /rebuild — the agent can steer() its own mood\n",
+        "     /amp <f> /layers <a:b> /rebuild — the OPERATOR steers; the model\n"
+        "     never sees the controls (/probe goes to stderr)\n",
         prog, DEFAULT_MODEL);
 }
 
