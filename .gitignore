@@ -9,3 +9,8 @@ work/*
 
 # runtime self-hosting mounts
 .internal-*/
+
+# build artifacts
+probe_dbg
+tests/test_toolparse
+tests/probe_load
